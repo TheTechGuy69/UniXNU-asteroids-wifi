@@ -19,6 +19,7 @@
 #include <ipc/ipc_space.h>
 #include <ipc/ipc_port.h>
 #include <string.h>
+#include <kern/kalloc.h>
 // arm64e (iOS 27): 47-bit user addresses and signed return addresses (sheng's current BootUiTraceProbe.c).
 #if defined(__arm64e__)
 #include <ptrauth.h>
@@ -66,7 +67,11 @@ static struct bt_hotrow hot_draft[BT_ROLES][BT_HOT],hot_published[BT_ROLES][BT_H
 #define BT_TRAPPED 3
 static struct bt_hotrow trap_draft[BT_ROLES][BT_TRAPPED],trap_published[BT_ROLES][BT_TRAPPED];
 static struct bt_hotrow cpu_draft[BT_ROLES][BT_CPU],cpu_published[BT_ROLES][BT_CPU];
-static struct bt_groups draft,published;
+// The thread group tables (about 33 KiB each) are allocated by the first boot_ui_trace_begin, so they cost nothing in __DATA unless
+// boot-ui-trace=1 runs the trace: the iOS 27 iPhone kernelcache leaves the kernel's __DATA no room (2026-11-30 sync).
+static struct bt_groups *draft_tables,*published_tables;
+#define draft (*draft_tables)
+#define published (*published_tables)
 static unsigned trace_lock;
 static char draft_names[BT_ROLES][32],published_names[BT_ROLES][32];
 static unsigned draft_pid[BT_ROLES],published_pid[BT_ROLES],draft_slide[BT_ROLES],published_slide[BT_ROLES];
@@ -76,6 +81,15 @@ unsigned boot_ui_trace_ready,boot_ui_trace_groups,boot_ui_trace_threads,boot_ui_
 volatile unsigned boot_ui_trace_phase,boot_ui_trace_index;
 
 void boot_ui_trace_begin(void) {
+ if(!published_tables) {
+  struct bt_groups *a=kalloc_data(sizeof(*a),Z_WAITOK|Z_ZERO),*b=kalloc_data(sizeof(*b),Z_WAITOK|Z_ZERO);
+  if(!a || !b) {
+   if(a)kfree_data(a,sizeof(*a));
+   if(b)kfree_data(b,sizeof(*b));
+   return;
+  }
+  draft_tables=a;__atomic_store_n(&published_tables,b,__ATOMIC_RELEASE);
+ }
  memset(draft_main,0,sizeof(draft_main));memset(hot_draft,0,sizeof(hot_draft));memset(trap_draft,0,sizeof(trap_draft));memset(cpu_draft,0,sizeof(cpu_draft));
  memset(&draft,0,sizeof(draft));memset(draft_pid,0,sizeof(draft_pid));
  memset(draft_slide,0,sizeof(draft_slide));memset(draft_names,0,sizeof(draft_names));
@@ -94,6 +108,7 @@ static void lookup_peer(struct bt_entry *e,ipc_space_t space) {
  e->peer=ipc_port_get_receiver_task_locked(port,NULL);e->peer_code=(e->regs[1]&1)?0:5;ip_mq_unlock(port);
 }
 void boot_ui_trace_task(task_t task,unsigned index,int pid,const char *name,unsigned slide) {
+ if(!draft_tables)return;
  if(!ml_get_interrupts_enabled()){++draft_busy;return;}
  if(index<1 || index>BT_ROLES)return;
  unsigned role=index-1;
@@ -206,6 +221,7 @@ void boot_ui_trace_task(task_t task,unsigned index,int pid,const char *name,unsi
  vm_map_deallocate(map);boot_ui_trace_phase=1;
 }
 void boot_ui_trace_publish(void) {
+ if(!draft_tables)return;
  if(!__atomic_exchange_n(&trace_lock,1,__ATOMIC_ACQUIRE)) {
   published=draft;memcpy(published_main,draft_main,sizeof(draft_main));memcpy(hot_published,hot_draft,sizeof(hot_draft));memcpy(trap_published,trap_draft,sizeof(trap_draft));memcpy(cpu_published,cpu_draft,sizeof(cpu_draft));memcpy(published_pid,draft_pid,sizeof(draft_pid));
   memcpy(published_slide,draft_slide,sizeof(draft_slide));memcpy(published_names,draft_names,sizeof(draft_names));
@@ -220,7 +236,7 @@ void boot_ui_trace_publish(void) {
 // chain (idle workqueue threads) are left out. Raw hex user addresses; cache+ is the shared cache slide and image the main executable's
 // header. Returns the number of rows written (0 while the trace is being published).
 unsigned boot_ui_trace_role_rows(unsigned role,char rows[][120],unsigned max,unsigned detail) {
- if(role>=BT_ROLES || max<6 || __atomic_exchange_n(&trace_lock,1,__ATOMIC_ACQUIRE))return 0;
+ if(role>=BT_ROLES || max<6 || !__atomic_load_n(&published_tables,__ATOMIC_ACQUIRE) || __atomic_exchange_n(&trace_lock,1,__ATOMIC_ACQUIRE))return 0;
  unsigned n=0;const struct bt_main *m=&published_main[role];const struct bt_entry *e=&m->entry;const char c=bt_role_char(role,m);
  if(m->pid && detail) {
   snprintf(rows[n++],120,"STK%c p%d cache+%x image=%llx pc=%llx lr=%llx fperr=%u peer=%d/e%u",c,m->pid,m->slide,m->image,e->pc,e->lr,m->error,
@@ -291,7 +307,7 @@ unsigned boot_ui_trace_hot_rows(char rows[][120],unsigned max) {
 // The process a traced role is waiting on: the first of its thread groups that sends a Mach message to another task (peer above launchd,
 // not itself). 0 = none, -1 = the trace is being published (keep the previous answer).
 int boot_ui_trace_role_peer(unsigned role) {
- if(role>=BT_ROLES || __atomic_exchange_n(&trace_lock,1,__ATOMIC_ACQUIRE))return -1;
+ if(role>=BT_ROLES || !__atomic_load_n(&published_tables,__ATOMIC_ACQUIRE) || __atomic_exchange_n(&trace_lock,1,__ATOMIC_ACQUIRE))return -1;
  const char c=bt_role_char(role,&published_main[role]);int own=(int)published_pid[role],found=0;
  for(unsigned g=0;g<published.count && !found;++g) {
   const struct bt_entry *t=&published.entries[g];
@@ -301,7 +317,7 @@ int boot_ui_trace_role_peer(unsigned role) {
  return own?found:0;
 }
 void boot_ui_trace_snapshot(unsigned seconds) {
- if(__atomic_exchange_n(&trace_lock,1,__ATOMIC_ACQUIRE))return;
+ if(!__atomic_load_n(&published_tables,__ATOMIC_ACQUIRE) || __atomic_exchange_n(&trace_lock,1,__ATOMIC_ACQUIRE))return;
  unsigned groups_pages=(published.count+BT_ROWS-1)/BT_ROWS;if(!groups_pages)groups_pages=1;
  unsigned main_pages=0;
  if(published_main[0].pid || published_main[1].pid)main_pages=1;
