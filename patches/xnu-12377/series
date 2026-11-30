@@ -31,3 +31,6 @@ zzzzzzzzzd-board-rtc-offset.patch
 # The native Bluetooth runtime (bluetooth=1): the add-on's bluetooth-lib/ over /usr/lib and bluetooth-bin/ over /usr/sbin (sheng's
 # sheng-bluetooth-runtime.patch).
 zzzzzzzzze-board-bluetooth-runtime-mount.patch
+# The platform sleep hook ArmCpu (UniXNU 2026-11-17) installs with platform-sleep=1: its definition and calls in ml_arm_sleep
+# (UniXNU-sheng sheng-platform-sleep.patch, osfmk/arm64/cpu.c only). Unset on this board; the kernel links ArmCpu again.
+zzzzzzzzzf-board-platform-sleep-hook.patch
