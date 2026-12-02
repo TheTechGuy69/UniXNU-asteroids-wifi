@@ -24,13 +24,14 @@ UniXNU's:
 | `drivers/GopFramebuffer` | [filipnavara/GopFramebuffer](https://github.com/filipnavara/GopFramebuffer) (branch `asteroids-27`: UniXNU's current driver with this board's scanout pipes; `asteroids` holds the iPadOS 17 fork) | GOP framebuffer, zero-copy scanout and the GPU copy presenter |
 | `kits/AdrenoFirmware` | [filipnavara/AdrenoFirmware](https://github.com/filipnavara/AdrenoFirmware) (branch `asteroids`) | GMU/HFI kit with the A8xx performance table and votes |
 
-## State (2026-11-15)
+## State (2026-12-02)
 
 **iOS 27.0.1 (24A446, the iPhone17,4 images)** boots to the UI on the DEVELOPMENT kernel (2026-11-14; the iPhone
 kernelcache leaves less room, so `patches/xnu-12377-ios27` moves DTrace's probe records out of `__DATA_CONST`). It is
 somewhat sluggish and the wallpaper appears late. Typing in Settings pins a core: dictation availability keeps changing and
 each change rebuilds the iPhone keyboard's dock. Sound, Bluetooth and Wi-Fi run together in one image (2026-11-14, the
-merged `asteroids-resync`); Wi-Fi scans (36 networks seen) but was not joined to a network in those boots.
+merged `asteroids-resync`); Wi-Fi scans (36 networks seen) but was not joined to a network in those boots. The CPU
+stays busy (the big cores at 85–90% over a boot); what keeps them busy is not yet known.
 
 - Sound (2026-11-14): no 27 profile had ever enabled it (`audio=1` and the audio server plug-in were missing). With both,
   the plug-in posing as the built-in Codec device, a ringtone preview plays through the speakers; the lock and keyboard
@@ -41,8 +42,14 @@ merged `asteroids-resync`); Wi-Fi scans (36 networks seen) but was not joined to
   are untested.
 - Restart: most restarts on 27 (iOS and iPadOS) ended in a `vnode_rele_ext: usecount -ve` panic when the root was
   unmounted; the 27 kernels lacked UniXNU's kernproc root reference fix (`native-union-root-checkdirs.patch`, only in the
-  iPadOS 17 series). UniXNU 69520db adds it to the 27 series (upstream UniXNU/UniXNU#248); with it one restart completed
-  without the panic.
+  iPadOS 17 series). UniXNU 69520db adds it to the 27 series (upstream UniXNU/UniXNU#248); the restarts checked since
+  (four boots, 2026-11-15 to 2026-12-02) completed without the panic.
+- Lite mode (`lite=1`) also leaves out `fairplayd.H2`, `fskitd` and `aonsensed` (2026-11-15), which kept relaunching;
+  no launchd job relaunched in the next boot.
+- Upstream (2026-11-30 and 2026-12-02): UniXNU, Adreno740, GopFramebuffer, ArmDTPlatform, ShengUfs, AdrenoFirmware and
+  XnuPrelink are merged with upstream (UniXNU 11837dd). Upstream's metal2vulkan asks for host-cached coherent memory,
+  which the Adreno 810 lacks (no IO coherence), so without UniXNU's `patches/metal2vulkan/0101` everything was drawn
+  on the CPU; with it the 2026-12-02 boot made 4,677 GPU submissions in 7.5 minutes, with no GPU faults or stalls.
 
 **iPadOS 27.0.1 (24A446, the iPad17,3 images)** boots from UFS to the home screen on all eight cores (2026-11-11): touch and
 buttons work, the GPU add-on renders through Metal on the Adreno 810 (metal2vulkan and Turnip), the system apps are there,
