@@ -28,8 +28,10 @@ UniXNU's:
 
 **iOS 27.0.1 (24A446, the iPhone17,4 images)** boots to the UI on the DEVELOPMENT kernel (2026-11-14; the iPhone
 kernelcache leaves less room, so `patches/xnu-12377-ios27` moves DTrace's probe records out of `__DATA_CONST`). It is
-somewhat sluggish and the wallpaper appears late. Typing in Settings pins a core: dictation availability keeps changing and
-each change rebuilds the iPhone keyboard's dock. Sound, Bluetooth and Wi-Fi run together in one image (2026-11-14, the
+somewhat sluggish and the wallpaper appears late. Typing is fast since 2026-12-02: the Data seed had no `Offline Dictation
+Status` (`com.apple.assistant.support`), so each dictation availability query announced a change and the iPhone keyboard's
+dock rebuilt itself in a loop; UniXNU 1f3f2a8 seeds it empty (`scripts/seed-data-prefs.py` adds it to an existing seed, which
+then needs one boot with `data-reset=1`). Sound, Bluetooth and Wi-Fi run together in one image (2026-11-14, the
 merged `asteroids-resync`); Wi-Fi scans (36 networks seen) but was not joined to a network in those boots. The CPU
 stays busy (the big cores at 85–90% over a boot); what keeps them busy is not yet known.
 
