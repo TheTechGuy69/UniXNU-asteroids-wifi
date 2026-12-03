@@ -33,7 +33,21 @@ int hex_dump_to_buffer(const void *buf, size_t len, int rowsize, int groupsize, 
 struct nw_fwd { u32 w0, w1, a[NW_FWD_ARGS]; };
 static struct nw_fwd *nw_fwd;
 static unsigned nw_fwd_total, nw_fwd_events, nw_fwd_bad, nw_fwd_raw;
+/* The firmware's path that copies frames out of host receive buffers (wal_rx_offload.c, whal_reo.c remote_data_ind, offloadif_data_hdlr.c,
+ * offload_mgr.c: Data.msc ids 759-761, 1096-1102, 1717-1730, 4875-4912; wlan_vdev.c connecting client 5559-5561 and
+ * wlan_vdev_schedule.c first beacon / peer authorized 5642-5645), logged as they arrive in the dump's "fwd" form: its DMA copy
+ * occasionally never completes (wal_rx_fill_remote_pkt:593/602, a 100 ms wait at seg6 0x48a900), and the dump at the fatal error ends
+ * before the copy that failed. At most NW_FWR_BURST such lines per diag event; the rest are counted (nw_fwr_dropped). */
+#define NW_FWR_BURST 24
+static unsigned nw_fwr_logged, nw_fwr_dropped;
+/* The receive buffer the firmware last named on that path (whal_reo_remote_data_ind addr, id 760; offloadif buffer and cookie, id 1730),
+ * for the board's dump when the WPSS dies (nw_wifi_remote_dump). */
+u32 nw_fwr_addr, nw_fwr_addr_hi, nw_fwr_cookie, nw_fwr_cookie_addr;
+static int nw_fwr_wanted(unsigned id) {
+  return (id >= 759 && id <= 761) || (id >= 1096 && id <= 1102) || (id >= 1717 && id <= 1730) || (id >= 4875 && id <= 4912) ||
+         (id >= 5559 && id <= 5561) || (id >= 5642 && id <= 5645); }
 void nw_fw_diag(const void *data, unsigned long len) {
+  unsigned burst = 0;
   const u8 *p = data;
   nw_fwd_events++;
   if (!nw_fwd) nw_fwd = kzalloc(NW_FWD_RECORDS * sizeof(*nw_fwd), GFP_ATOMIC);
@@ -58,6 +72,17 @@ void nw_fw_diag(const void *data, unsigned long len) {
     r->w0 = w[0]; r->w1 = w[1]; memset(r->a, 0, sizeof(r->a));
     memcpy(r->a, p + head, pay < sizeof(r->a) ? pay : sizeof(r->a));
     nw_fwd_total++;
+    if ((w[1] >> 16) == 760) { nw_fwr_addr = r->a[0]; nw_fwr_addr_hi = r->a[1]; }
+    if ((w[1] >> 16) == 1730) { nw_fwr_cookie_addr = r->a[1]; nw_fwr_cookie = r->a[2]; }
+    if (nw_fwr_wanted(w[1] >> 16)) {
+      if (burst < NW_FWR_BURST) {
+        burst++; nw_fwr_logged++;
+        lx_log(6, "fwd %06x %u/%u/%u: %x %x %x %x %x %x", r->w0 & 0xffffff, r->w0 >> 24, r->w1 >> 16, (unsigned)pay, r->a[0], r->a[1],
+               r->a[2], r->a[3], r->a[4], r->a[5]);
+      } else if (!(nw_fwr_dropped++ & 255)) {
+        lx_log(6, "fw remote path: %u logged, %u not", nw_fwr_logged, nw_fwr_dropped);
+      }
+    }
     p += head + padded; len -= head + padded;
   }
 }

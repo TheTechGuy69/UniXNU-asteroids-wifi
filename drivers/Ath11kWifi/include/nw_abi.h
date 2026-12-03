@@ -103,6 +103,11 @@ int nw_wifi_tx_packet(void *context, size_t length, nw_packet_reader reader, voi
 void nw_wifi_status_get(struct nw_wifi_status *st);
 void nw_wifi_tx_reasons(char *text, int size);                          /* the driver's transmit completion counts, as text */
 void nw_wifi_link_state(char *text, int size); /* worker only; reads cached peer rates, no firmware request */
+void nw_wifi_ring_sample(void);                 /* worker only; records each receive ring's lowest and highest fill */
+void nw_wifi_ring_state(char *text, int size);
+void nw_wifi_remote_dump(void);
+void nw_wifi_peer_state(char *text, int size);
+void nw_wifi_quiesce(void);  /* worker only; receive ring pointers and fills since the last call, rings separated by '|' */
 int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b);
 void nw_wifi_set_platform(const struct lx_platform *p); /* before exposing native socket callbacks */
 int nw_wifi_step(void);                                                   /* nonzero while frames move: call again without sleeping */

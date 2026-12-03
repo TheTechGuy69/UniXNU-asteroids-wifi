@@ -44,6 +44,9 @@ extern "C" int asteroids_wpss_qrtr_send(const void *packet, uint32_t length);
 extern "C" int asteroids_wpss_smp2p_wlan(uint32_t mask, uint32_t value);
 extern "C" int32_t asteroids_wpss_smp2p_send(unsigned entry, uint32_t message);
 extern "C" int32_t asteroids_wpss_soc_wake_in(void);
+extern "C" volatile int asteroids_wifi_quiet;
+extern "C" volatile int32_t asteroids_wpss_dump[4];
+extern "C" void asteroids_wpss_kick(void);
 extern "C" int asteroids_wpss_aop(const char *message);
 extern "C" int32_t asteroids_wpss_aop_result(void);
 extern "C" volatile unsigned nw_wifi_idle_ps;  // the module's: IMPS on (wifi-idle-ps, default 1)
@@ -51,6 +54,7 @@ extern "C" volatile unsigned nw_wifi_wmi_mem;  // the module's: answer the firmw
 extern "C" int asteroids_modem_file(const char *path, uint8_t **data, size_t *size);
 extern "C" volatile int32_t native_wpss_stats[16];
 extern "C" volatile uint32_t nw_wifi_cpr_mv;  // the module's: the CX voltage the firmware asked for (QMI capability reply)
+extern "C" uint64_t nw_wifi_ddr_ranges[6];  // the module's: the host DDR ranges declared to the firmware (start, size pairs)
 extern "C" void _disable_preemption(void);
 extern "C" void _enable_preemption(void);
 
@@ -109,6 +113,17 @@ void logf(int level, const char *fmt, ...) {
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
     pLog(level, line);
+}
+// The receive rings (nw_wifi_ring_state: "name fill/entries [min-max] hp:tp" separated by '|'), two rings a line (the board log keeps 100 characters of each line).
+void logRings(const char *why) {
+    char text[512]; nw_wifi_ring_state(text, sizeof text);
+    const char *at = text; int part = 0;
+    while (*at) {
+        const char *end = at; for (int rings = 0; *end && rings < 2; ++rings) {const char *bar = strchr(end, '|'); end = bar ? bar + 1 : end + strlen(end);}
+        int length = (int)(end - at); if (length && at[length - 1] == '|') length--;
+        logf(6, "rings %s%d %.*s", why, part++, length, at);
+        at = end;
+    }
 }
 
 // ---- the DMA window: one physically contiguous block, mapped write-combined, handed out in pieces (sheng's allocator) ----
@@ -900,6 +915,25 @@ void wifiThread(void *, wait_result_t) {
     static const struct nw_wifi_events events = {scanDone, connectDone, nullptr, nullptr, nullptr, nullptr, nullptr};
     nw_wifi_set_events(&events);
     controlStart();
+    // The host memory the chip may reach (QMI host capability ddr_range; icnss2 sends the WLAN IOVA window and the MSA region).
+    // The firmware (0x49a540 in segment 6) reads only the first two ranges, drops one that starts below 0x1001 or wraps, and programs
+    // its PCIe bridge filter (ccpm_pcie.c) to block everything outside ONE span: from the lower range's start to the higher range's end
+    // (overlapping ranges program nothing). Every address the chip touches must be in that span: the DMA arena (the streams pass
+    // through, so its address is the chip's) and the GIC interrupt doorbell, which here is a physical address below the arena (stock
+    // maps it into the IOVA window). So: the doorbell page, then the MSA (wlan_msa_region@a6400000); the arena lies between them.
+    // Seen: arena+MSA (ddr1/ddr2, a third range is ignored) blocked the doorbell (1072 invalid PCIe write); 0..4G+MSA (ddr3) dropped
+    // the first range and left only the MSA (1077 invalid PCIe read).
+    // wifi-ddr=0 declares none (as before 2026-12-02: the firmware's own copies into refill buffers failed, wal_rx_offload.c:593/602).
+    unsigned ddr = 1;
+    PE_parse_boot_argn("wifi-ddr", &ddr, sizeof ddr);
+    if (ddr) {
+        const uint64_t lo = kMsiAddr & ~0xfffULL, hi = 0xa6400000ULL + 0xc00000ULL;
+        nw_wifi_ddr_ranges[0] = lo; nw_wifi_ddr_ranges[1] = 0x1000;
+        nw_wifi_ddr_ranges[2] = 0xa6400000ULL; nw_wifi_ddr_ranges[3] = 0xc00000ULL;
+        if (gArena.iova < lo || gArena.iova + gArena.bytes > hi)
+            logf(3, "wifi: DMA arena 0x%llx+0x%llx outside the declared span 0x%llx-0x%llx", (unsigned long long)gArena.iova,
+                 (unsigned long long)gArena.bytes, (unsigned long long)lo, (unsigned long long)hi);
+    }
     const int r = nw_wifi_start(&plat, &board);
     native_wlan_stats[14] = r;
     if (r) {fail(StStarted, r); return;}
@@ -935,7 +969,19 @@ void wifiThread(void *, wait_result_t) {
             loadRounds = n; loadIrqs = irqsNow; nextLoad = pNow() + 30000;
         }
         applyCpr();
-        const int busy = nw_wifi_step();
+        // After the WPSS died the module is quiesced and no longer stepped: its memory is released and dumped (WpssProbe.cpp), and the
+        // chip's registers must not be touched after that.
+        const int busy = asteroids_wifi_quiet ? 0 : nw_wifi_step();
+        // The receive rings every 5 s once the radio is on (wifi-rings=0: off), their lowest and highest fill sampled every round.
+        static unsigned ringLog = 1; static uint64_t nextRings;
+        if (n == 0) PE_parse_boot_argn("wifi-rings", &ringLog, sizeof ringLog);
+        if (ringLog && powered) {
+            nw_wifi_ring_sample();
+            if (pNow() >= nextRings) {
+                nextRings = pNow() + 5000; logRings("5s");
+                char peer[100]; nw_wifi_peer_state(peer, sizeof peer); logf(6, "peer: %s", peer);
+            }
+        }
         if (!powered && nw_wifi_stats.stage >= 4) {
             // As icnss2 around every ring pointer write of the vendor host (hal_srng delayed register writes: prevent L1, i.e. leave the
             // WPSS-chip link's power save, and a SoC wake vote): asked once and held (wifi-awake=0 skips). Without them the firmware
@@ -962,7 +1008,19 @@ void wifiThread(void *, wait_result_t) {
         if (!wpssDead && native_wpss_stats[3] > 0 && (native_wpss_stats[3] & 1)) {
             wpssDead = true;
             logf(3, "wifi: WPSS fatal (slave %x)", native_wpss_stats[3]);
+            logRings("fatal");
+            nw_wifi_remote_dump();  // the receive buffer the firmware's failed copy (wal_rx_fill_remote_pkt) last named
+            nw_wifi_quiesce();
+            asteroids_wifi_quiet = 1;   // WpssProbe.cpp waits for this before it shuts the WPSS down and dumps its memory
+            asteroids_wpss_kick();
             fwdLeft = 240; fwdAt = pNow();
+        }
+        // The WPSS memory dump's progress (WpssProbe.cpp: [0] stage, [1] status, [2] KiB exported, [3] ms).
+        static int32_t dumpSeen;
+        if (asteroids_wpss_dump[0] != dumpSeen && asteroids_wpss_dump[0] >= 4) {
+            dumpSeen = asteroids_wpss_dump[0];
+            logf(6, "wpss dump: stage %d status %d, %d KiB in %d ms", asteroids_wpss_dump[0], asteroids_wpss_dump[1], asteroids_wpss_dump[2],
+                 asteroids_wpss_dump[3]);
         }
         // The firmware's last diag records after it died: 80 a round, oldest first, a round every 2.5 s (the log takes 100 lines a slot).
         if (fwdLeft && pNow() >= fwdAt) {

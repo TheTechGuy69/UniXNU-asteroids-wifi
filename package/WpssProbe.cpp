@@ -38,6 +38,10 @@ extern "C" {
 extern "C" {volatile int32_t native_wpss_stats[16]; char native_wpss_text[96]; char native_wpss_services[160]; char native_wpss_files[256];
             volatile uint32_t native_wpss_wlen[4]; char native_wpss_crash[224];}
 extern "C" int asteroids_modem_list(const char *path, char *out, size_t cap);
+extern "C" int boot_log_export_put(uint32_t, uint32_t, uint32_t, const void *, uint32_t);
+// The WPSS memory dump after a fatal error: [0] stage (1 wanted, 2 stop asked, 3 shut down, 4 mapped, 5 exported; negative: failed there),
+// [1] status, [2] KiB exported, [3] ms from the fatal error to the end. asteroids_wifi_quiet: the WiFi worker stopped touching the chip.
+extern "C" {volatile int32_t asteroids_wpss_dump[4]; volatile int asteroids_wifi_quiet;}
 
 namespace {
 namespace R = asteroids_remote;
@@ -69,6 +73,7 @@ QcomSmp2p gP2p;
 int gStop = -1, gWlanOut = -1, gWakeOut = -1, gPowerSaveOut = -1;
 uint32_t gSlave;
 bool gHandedOver, gRunning;
+uint64_t gFatalAt;
 QcomGlink gGlink;
 bool gGlinkStarted;
 QcomGlinkChannel *gChannel;
@@ -243,7 +248,10 @@ void serviceSmp2p() {
     const int wlan = qcom_smp2p_find_in(&gP2p, "wlan"), wake = qcom_smp2p_find_in(&gP2p, "wlan_soc_wake");
     native_wpss_stats[15] = (native_wpss_stats[15] & ~0xffff) | (int32_t)((wlan >= 0 ? qcom_smp2p_in_value(&gP2p, wlan) & 0xff : 0) |
                                                                          (wake >= 0 ? (qcom_smp2p_in_value(&gP2p, wake) & 0xff) << 8 : 0));
-    if (changed & value & kFatal) readCrashReason();
+    if (changed & value & kFatal) {
+        readCrashReason();
+        if (gRunning && !asteroids_wpss_dump[0]) {asteroids_wpss_dump[0] = 1; gFatalAt = mach_absolute_time();}
+    }
     if ((value & kHandover) && !gHandedOver) {
         gHandedOver = true;
         R::voteRails("cx.lvl", "mx.lvl", 0, 0);  // the WPSS holds its own votes now (Linux drops the proxy votes at handover)
@@ -287,7 +295,136 @@ void replay() {
     }
     gHeld = 0;
 }
+// The WPSS's memory after a fatal error (wifi-dump=0: off), as Linux's remoteproc coredump takes it for a crashed q6v5_pas: the stop
+// request on master-kernel (bit 0) with up to 1 s for the stop acknowledgement (slave-kernel bit 3), then PAS_SHUTDOWN, which gives the
+// carveout back to this side; then the whole carveout (0x9bb00000 + 25 MiB, the firmware's c0000000+ data at pa = va - 0xc0000000 +
+// 0x9bc00000) goes to BootLog's export region as a RAM dump (a generation with the top bit set, which the boot's later exports leave
+// alone), and scripts/pull-asteroids-log.py fetches it as wpss-minidump.bin. First the WiFi worker must have quiesced the module (up to 5 s).
+// Purpose: wal_rx_fill_remote_pkt's copy engine state (its channel table, CE8 ring and error record) when the copy never completed.
+void dumpAfterFatal() {
+    static bool done;
+    if (done || asteroids_wpss_dump[0] != 1) return;
+    unsigned want = 1;
+    PE_parse_boot_argn("wifi-dump", &want, sizeof want);
+    if (!want) {done = true; asteroids_wpss_dump[0] = -1; return;}
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - gFatalAt, &ns);
+    if (!asteroids_wifi_quiet && ns < 5000000000ull) return;   // again on the next round
+    done = true;
+    auto finish = [](int stage, int status) {
+        uint64_t n = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - gFatalAt, &n);
+        asteroids_wpss_dump[1] = status; asteroids_wpss_dump[3] = (int32_t)(n / 1000000); asteroids_wpss_dump[0] = stage;
+    };
+    if (gStop >= 0) {
+        qcom_smp2p_update(&gP2p, gStop, 1, 1);
+        kickSmp2p();
+        asteroids_wpss_dump[0] = 2;
+        R::waitUntil(1000, [](void *) {serviceSmp2p(); return (gSlave & (1u << 3)) != 0;}, nullptr);
+    }
+    R::pasShutdown(kPasWpss);
+    gRunning = false;
+    asteroids_wpss_dump[0] = 3;
+    // The full carveout reads as ciphertext from this side (dump1: no page matched the image), so the export is the minidump instead
+    // (Linux qcom_common.c qcom_minidump): SMEM item 602, the global table (status, revision, enabled, subsystem count, then per subsystem
+    // status, enabled, encryption status, encryption required, region count, regions base pointer), each subsystem's region table
+    // (name[16], sequence, valid, address, size: 40 bytes) and the regions themselves. Only memory in the WPSS carveout or SMEM
+    // (0x81d00000 + 2 MiB, the stock smem_region) is read; other regions are listed without their bytes.
+    IODeviceMemory *device = IODeviceMemory::withRange(kWpssBase, kWpssSize);
+    IOMemoryMap *map = device ? device->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+    if (device) device->release();
+    if (!map) {finish(-4, -1); return;}
+    asteroids_wpss_dump[0] = 4;
+    const uint8_t *carve = reinterpret_cast<const uint8_t *>(map->getVirtualAddress());
+    const QcomSmem &smem = R::smem();
+    constexpr uint64_t kSmemPa = 0x81d00000, kSmemSize = 0x200000;
+    // SMEM is a Device mapping: memcpy's unaligned and paired loads fault there (md2 and md3 froze right after the fatal error), so
+    // whatever lies in SMEM is first copied to the heap with aligned 32-bit reads, and only the copy is handed on.
+    constexpr uint32_t kCopyBytes = 2u << 20;
+    uint8_t *copies = static_cast<uint8_t *>(IOMallocData(kCopyBytes));
+    uint32_t copied = 0;
+    auto fromSmem = [&](uint32_t offset, uint32_t size) -> const uint8_t * {
+        const uint32_t words = (size + 3) / 4;
+        if (!copies || (offset & 3) || words * 4 > kCopyBytes - copied) return nullptr;
+        uint32_t *to = reinterpret_cast<uint32_t *>(copies + copied);
+        const volatile uint32_t *from = reinterpret_cast<const volatile uint32_t *>(smem.base + offset);
+        for (uint32_t w = 0; w < words; ++w) to[w] = from[w];
+        copied += (words * 4 + 7) & ~7u;
+        return reinterpret_cast<const uint8_t *>(to);
+    };
+    auto at = [&](uint64_t pa, uint64_t size) -> const uint8_t * {
+        if (!size) return nullptr;
+        if (pa >= kWpssBase && pa + size <= kWpssBase + kWpssSize && pa + size > pa) return carve + (pa - kWpssBase);
+        if (pa >= kSmemPa && pa + size <= kSmemPa + kSmemSize && pa + size <= kSmemPa + smem.size)
+            return fromSmem((uint32_t)(pa - kSmemPa), (uint32_t)size);
+        return nullptr;
+    };
+    QcomSmemPartition global;
+    uint32_t tocAt = 0, tocSize = 0;
+    const bool haveToc = !qcom_smem_partition(&smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) &&
+                         !qcom_smem_find(&smem, &global, 602, &tocAt, &tocSize) && tocSize >= 16;
+    const uint8_t *toc = haveToc ? fromSmem(tocAt, tocSize) : nullptr;
+    // the blob: "WPSSMD01", u32 toc size, the toc; per subsystem with a readable region table: "SSUB", u32 index, u32 count, the table;
+    // per region whose bytes are readable: "REGN", u32 subsystem, u32 region, u32 size, the bytes
+    struct Piece {const void *data; uint32_t size;};
+    // heap, not static: the kernel's __DATA has no room for 64 KiB of tables (md1's first link)
+    constexpr unsigned kPieces = 2048;
+    Piece *pieces = static_cast<Piece *>(IOMallocData(kPieces * sizeof(Piece)));
+    uint32_t (*heads)[4] = static_cast<uint32_t (*)[4]>(IOMallocData(kPieces * 4 * sizeof(uint32_t)));
+    if (!pieces || !heads) {
+        if (pieces) IOFreeData(pieces, kPieces * sizeof(Piece));
+        if (heads) IOFreeData(heads, kPieces * 4 * sizeof(uint32_t));
+        map->release(); if (copies) IOFreeData(copies, kCopyBytes); finish(-4, -2); return;
+    }
+    unsigned n = 0, h = 0; uint64_t total = 0;
+    auto add = [&](const void *data, uint32_t size) {if (n < kPieces && size) {pieces[n++] = {data, size}; total += size;}};
+    static const char magic[8] = {'W','P','S','S','M','D','0','1'};
+    add(magic, 8);
+    static uint32_t tocLen; tocLen = toc ? tocSize : 0;
+    add(&tocLen, 4);
+    if (toc) add(toc, tocSize);
+    if (toc) {
+        uint32_t count = 0; memcpy(&count, toc + 12, 4);
+        for (uint32_t i = 0; i < count && i < 16 && 16 + (i + 1) * 32 <= tocSize; ++i) {
+            const uint8_t *ss = toc + 16 + i * 32;   // le32 x5, then the le64 base pointer at its natural alignment (+24)
+            uint32_t regions = 0; uint64_t base = 0;
+            memcpy(&regions, ss + 16, 4); memcpy(&base, ss + 24, 8);
+            if (!regions || regions > 256 || h >= 2040) continue;
+            const uint8_t *table = at(base, (uint64_t)regions * 40);
+            if (!table) continue;
+            heads[h][0] = 0x42555353u; heads[h][1] = i; heads[h][2] = regions; add(heads[h], 12); ++h;
+            add(table, regions * 40);
+            for (uint32_t r = 0; r < regions && h < 2040; ++r) {
+                uint64_t ra = 0, rs = 0; memcpy(&ra, table + r * 40 + 24, 8); memcpy(&rs, table + r * 40 + 32, 8);
+                if (!rs || rs > (16u << 20)) continue;
+                const uint8_t *bytes = at(ra, rs);
+                if (!bytes) continue;
+                heads[h][0] = 0x4e474552u; heads[h][1] = i; heads[h][2] = r; heads[h][3] = (uint32_t)rs; add(heads[h], 16); ++h;
+                add(bytes, (uint32_t)rs);
+            }
+        }
+    }
+    const uint32_t generation = 0x80000000u | 0x5751u;
+    int status = total > (100u << 20) ? -11 : 0;
+    uint32_t off = 0;
+    for (unsigned i = 0; i < n && !status; ++i) {
+        // pieces go in at most 1 MiB at a time
+        for (uint32_t done = 0; done < pieces[i].size && !status;) {
+            const uint32_t piece = pieces[i].size - done < (1u << 20) ? pieces[i].size - done : (1u << 20);
+            status = boot_log_export_put(generation, (uint32_t)total, off, (const uint8_t *)pieces[i].data + done, piece);
+            done += piece; off += piece;
+        }
+        if (!status) asteroids_wpss_dump[2] = (int32_t)(off >> 10);
+    }
+    map->release();
+    IOFreeData(pieces, kPieces * sizeof(Piece));
+    IOFreeData(heads, kPieces * 4 * sizeof(uint32_t));
+    if (copies) IOFreeData(copies, kCopyBytes);
+    finish(status ? -5 : 5, status ? status : (int32_t)(haveToc ? tocSize : 0xfff));
+}
 void service() {
+    if (!gRunning) return;
+    dumpAfterFatal();
     if (!gRunning) return;
     replay();
     native_wpss_stats[2] = native_wpss_stats[2] + 1;
@@ -484,6 +621,8 @@ extern "C" int asteroids_wpss_aop(const char *message) {
 }
 extern "C" int32_t asteroids_wpss_aop_result(void) {return gAopPending ? 1 : gAopResult;}
 extern "C" int asteroids_wpss_pending(void) {return gRunning && gCount != 0;}
+// A turn for the ADSP thread (the WiFi worker after it quiesced the module, so the memory dump starts without waiting for an event).
+extern "C" void asteroids_wpss_kick(void) {R::wakeWpss();}
 
 // ---- the router link for the WiFi module (wifi=5): raw QRTR packets both ways ----
 // attach: packets from the WPSS go to rx (on the ADSP thread; copy before returning), link changes to state. Returns 0, or -19 when the

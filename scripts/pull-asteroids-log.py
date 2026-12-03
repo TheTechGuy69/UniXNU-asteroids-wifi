@@ -51,6 +51,27 @@ def main():
     subprocess.run([sys.executable, ROOT / 'scripts/read-sheng-log.py', '--decode', str(log), '--out', str(args.out)], check=True)
     for run in sorted(p for p in args.out.iterdir() if p.is_dir() and (p / 'header.txt').exists()):
         pull_diag(args, run, partition)
+        pull_ramdump(args, run, partition)
+
+
+def pull_ramdump(args, run, partition):
+    """A RAM dump export (package/BootLog.c: generation with the top bit set, e.g. WpssProbe.cpp's WPSS memory after a fatal error)."""
+    h = dict(line.split('=', 1) for line in (run / 'header.txt').read_text().splitlines() if '=' in line)
+    generation, size, first, below = (int(h.get(k, 0), 0) for k in ('export_generation', 'export_bytes', 'export_first', 'export_below'))
+    if not (generation & 0x80000000) or not size or not below:
+        return
+    blocks = (size + BLOCK - 1) // BLOCK
+    remote = '/tmp/asteroids-ramdump.bin'
+    adb('shell', f'dd if={args.device} of={remote} bs={BLOCK} skip={partition - LOG_BLOCKS - below + first} count={blocks} 2>/dev/null',
+        check=False)
+    out = run / {0x5750: 'wpss-dump.bin', 0x5751: 'wpss-minidump.bin'}.get(generation & 0xffff, 'ram-dump.bin')
+    adb('pull', remote, str(out))
+    adb('shell', f'rm -f {remote}', check=False)
+    if out.stat().st_size != blocks * BLOCK:
+        sys.exit(f'ram dump: short read, {out.stat().st_size} of {blocks * BLOCK} bytes')
+    with open(out, 'r+b') as f:
+        f.truncate(size)
+    print(f'{out}: {size} bytes (generation {generation:#x})')
 
 
 def pull_diag(args, run, partition):

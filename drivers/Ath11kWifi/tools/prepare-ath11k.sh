@@ -145,6 +145,62 @@ s = s.replace(old, '\tif (resp.voltage_mv_valid) {\n\t\textern u32 nw_wifi_cpr_m
 open(dst, 'w').write(s)
 PY
 grep -q 'nw_wifi_cpr_mv = resp.voltage_mv' $O/qmi.c || { echo "qmi.c patch missed" >&2; exit 1; }
+# The host DDR ranges the firmware may copy to: icnss2 (wlfw_host_cap_send_sync) sends the WLAN IOVA window and the MSA region in the
+# host capability (ddr_range, TLV 0x1F; ath11k's request ends at mem_cfg_mode). The WCN6750 vendor firmware copies frames it handles
+# itself (REO "remote data") into host refill buffers (wal_rx_fill_remote_pkt) and, with no range declared, its copy refused them: the
+# firmware asserted at wal_rx_offload.c:593/602 soon after a join. The board puts its ranges (start, size pairs; size 0 ends the list)
+# in nw_wifi_ddr_ranges before nw_wifi_start; qmi.h stays Linux's, so the request wraps ath11k's and the element list is extended.
+python3 - "$O/qmi.c" <<'PY'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+fn = 'int ath11k_qmi_host_cap_send(struct ath11k_base *ab)\n'
+assert s.count(fn) == 1, "qmi.c host cap mark"
+helper = """/* Ath11kWifi: the host capability with the DDR ranges (see tools/prepare-ath11k.sh). */
+#define NW_DDR_RANGES 3
+struct nw_ddr_range { u64 start, size; };
+struct nw_host_cap_req { struct qmi_wlanfw_host_cap_req_msg_v01 base; u8 ddr_range_valid; struct nw_ddr_range ddr_range[NW_DDR_RANGES]; };
+u64 nw_wifi_ddr_ranges[2 * NW_DDR_RANGES];
+static const struct qmi_elem_info nw_ddr_range_ei[] = {
+\t{ .data_type = QMI_UNSIGNED_8_BYTE, .elem_len = 1, .elem_size = sizeof(u64), .array_type = NO_ARRAY, .tlv_type = 0,
+\t  .offset = offsetof(struct nw_ddr_range, start) },
+\t{ .data_type = QMI_UNSIGNED_8_BYTE, .elem_len = 1, .elem_size = sizeof(u64), .array_type = NO_ARRAY, .tlv_type = 0,
+\t  .offset = offsetof(struct nw_ddr_range, size) },
+\t{ .data_type = QMI_EOTI, .array_type = NO_ARRAY, .tlv_type = QMI_COMMON_TLV_TYPE },
+};
+static struct qmi_elem_info nw_host_cap_ei[ARRAY_SIZE(qmi_wlanfw_host_cap_req_msg_v01_ei) + 2];
+static const struct qmi_elem_info *nw_host_cap_ei_get(void)
+{
+\tconst size_t n = ARRAY_SIZE(qmi_wlanfw_host_cap_req_msg_v01_ei) - 1;   /* without the QMI_EOTI */
+
+\tif (nw_host_cap_ei[0].data_type)
+\t\treturn nw_host_cap_ei;
+\tmemcpy(nw_host_cap_ei, qmi_wlanfw_host_cap_req_msg_v01_ei, n * sizeof(nw_host_cap_ei[0]));
+\tnw_host_cap_ei[n] = (struct qmi_elem_info){ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(u8),
+\t\t.array_type = NO_ARRAY, .tlv_type = 0x1f, .offset = offsetof(struct nw_host_cap_req, ddr_range_valid) };
+\tnw_host_cap_ei[n + 1] = (struct qmi_elem_info){ .data_type = QMI_STRUCT, .elem_len = NW_DDR_RANGES,
+\t\t.elem_size = sizeof(struct nw_ddr_range), .array_type = STATIC_ARRAY, .tlv_type = 0x1f,
+\t\t.offset = offsetof(struct nw_host_cap_req, ddr_range), .ei_array = nw_ddr_range_ei };
+\tnw_host_cap_ei[n + 2] = qmi_wlanfw_host_cap_req_msg_v01_ei[n];
+\treturn nw_host_cap_ei;
+}
+
+"""
+s = s.replace(fn, helper + fn, 1)
+old = ('\tret = qmi_send_request(&ab->qmi.handle, NULL, &txn,\n\t\t\t       QMI_WLANFW_HOST_CAP_REQ_V01,\n'
+       '\t\t\t       QMI_WLANFW_HOST_CAP_REQ_MSG_V01_MAX_LEN,\n\t\t\t       qmi_wlanfw_host_cap_req_msg_v01_ei, &req);\n')
+assert s.count(old) == 1, "qmi.c host cap send mark"
+new = ('\tstruct nw_host_cap_req full;\n\tint ranges = 0;\n\n\tmemset(&full, 0, sizeof(full));\n\tfull.base = req;\n'
+       '\tfor (int i = 0; i < NW_DDR_RANGES && nw_wifi_ddr_ranges[2 * i + 1]; i++, ranges++) {\n'
+       '\t\tfull.ddr_range[i].start = nw_wifi_ddr_ranges[2 * i];\n\t\tfull.ddr_range[i].size = nw_wifi_ddr_ranges[2 * i + 1];\n'
+       '\t\tath11k_info(ab, "host ddr range %d: 0x%llx + 0x%llx\\n", i, full.ddr_range[i].start, full.ddr_range[i].size);\n\t}\n'
+       '\tfull.ddr_range_valid = ranges > 0;\n'
+       '\tret = qmi_send_request(&ab->qmi.handle, NULL, &txn,\n\t\t\t       QMI_WLANFW_HOST_CAP_REQ_V01,\n'
+       '\t\t\t       QMI_WLANFW_HOST_CAP_REQ_MSG_V01_MAX_LEN + 3 + NW_DDR_RANGES * 16,\n\t\t\t       nw_host_cap_ei_get(), &full);\n')
+s = s.replace(old, new, 1)
+open(path, 'w').write(s)
+PY
+grep -q 'nw_host_cap_ei_get(), &full' $O/qmi.c || { echo "qmi.c ddr range patch missed" >&2; exit 1; }
 # The vendor host follows the SRING_SETUPs with an HTT RX_RING_SELECTION_CFG for every per-MAC data ring (qca-wifi-host-cmn li/dp_li.c
 # dp_rxdma_ring_sel_cfg_li): which frames (FP only: control BA request, unicast and multicast data) and TLVs go to the ring, the buffer
 # size and where each TLV sits in a buffer (offsets valid). ath11k sends it for that ring only in monitor mode. With the WCN6750 vendor
@@ -275,4 +331,113 @@ s = s.replace(mark, helper + mark, 1)
 open(path, 'w').write(s)
 PY
 grep -q 'nw_dp_rx_put_crypto_param(ar, msdu' $O/dp_rx.c || { echo "dp_rx.c group IV patch missed" >&2; exit 1; }
+# Receive buffer ownership history (diagnostic for wal_rx_fill_remote_pkt:593/602): every cookie dp_rx.c allocates or releases in a
+# buffer idr is recorded with its call site and buffer address (src/nw_wifi.c nw_rxh_*), and the board prints the history of the buffer
+# the firmware's failed copy named. fwr2 found the firmware's entry (0x8c665020, cookie bfb) while ath11k held cookie bfb at 0x8c664020.
+python3 - "$O/dp_rx.c" <<'PY'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+mark = '#include "peer.h"\n'
+assert s.count(mark) == 1, "dp_rx.c include mark"
+hook = mark + """int nw_rxh_alloc(struct idr *idr, void *ptr, int start, int end, gfp_t gfp, int line);
+void nw_rxh_remove(struct idr *idr, unsigned long id, int line);
+#define idr_alloc(i, p, s, e, g) nw_rxh_alloc(i, p, s, e, g, __LINE__)
+#define idr_remove(i, id) nw_rxh_remove(i, id, __LINE__)
+"""
+s = s.replace(mark, hook, 1)
+open(path, 'w').write(s)
+PY
+grep -q 'define idr_remove(i, id) nw_rxh_remove' $O/dp_rx.c || { echo "dp_rx.c buffer history patch missed" >&2; exit 1; }
+# REO hashes received frames to REO2SW1-3 only, not REO2SW4 (as the vendor host's IPA build: WLAN_CFG_NUM_REO_RINGS_MAP 0x7 with
+# IPA_OFFLOAD, which the WCN6750 builds enable; dp_reo_remap_config leaves SW4 to the IPA path). With SW4 in the hash the vendor
+# firmware also took frames the host had received and recycled (fwr3: cookie 4ab freed by ath11k_dp_process_rx, reposted, then named
+# by whal_reo_remote_data_ind with the old buffer), and its DMA copy out of the recycled buffer never completed
+# (wal_rx_fill_remote_pkt:593/602).
+rm -f $O/hw.c
+python3 - "$A/hw.c" "$O/hw.c" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+s = open(src).read()
+fn = 'static void ath11k_hw_wcn6855_reo_setup(struct ath11k_base *ab)\n'
+start = s.index(fn)
+old = """	u32 ring_hash_map = HAL_HASH_ROUTING_RING_SW1 << 0 |
+		HAL_HASH_ROUTING_RING_SW2 << 4 |
+		HAL_HASH_ROUTING_RING_SW3 << 8 |
+		HAL_HASH_ROUTING_RING_SW4 << 12 |
+		HAL_HASH_ROUTING_RING_SW1 << 16 |
+		HAL_HASH_ROUTING_RING_SW2 << 20 |
+		HAL_HASH_ROUTING_RING_SW3 << 24 |
+		HAL_HASH_ROUTING_RING_SW4 << 28;
+"""
+at = s.index(old, start)
+assert at - start < 400, "wcn6855 reo hash map"
+new = """	u32 ring_hash_map = HAL_HASH_ROUTING_RING_SW1 << 0 |
+		HAL_HASH_ROUTING_RING_SW2 << 4 |
+		HAL_HASH_ROUTING_RING_SW3 << 8 |
+		HAL_HASH_ROUTING_RING_SW1 << 12 |
+		HAL_HASH_ROUTING_RING_SW2 << 16 |
+		HAL_HASH_ROUTING_RING_SW3 << 20 |
+		HAL_HASH_ROUTING_RING_SW1 << 24 |
+		HAL_HASH_ROUTING_RING_SW2 << 28;
+	u32 ring_hash_map3 = HAL_HASH_ROUTING_RING_SW3 << 0 |
+		HAL_HASH_ROUTING_RING_SW1 << 4 |
+		HAL_HASH_ROUTING_RING_SW2 << 8 |
+		HAL_HASH_ROUTING_RING_SW3 << 12 |
+		HAL_HASH_ROUTING_RING_SW1 << 16 |
+		HAL_HASH_ROUTING_RING_SW2 << 20 |
+		HAL_HASH_ROUTING_RING_SW3 << 24 |
+		HAL_HASH_ROUTING_RING_SW1 << 28;
+"""
+s = s[:at] + new + s[at + len(old):]
+old3 = """	ath11k_hif_write32(ab, reo_base + HAL_REO1_DEST_RING_CTRL_IX_3,
+			   ring_hash_map);
+}
+"""
+at3 = s.index(old3, at)
+s = s[:at3] + old3.replace("ring_hash_map);", "ring_hash_map3);") + s[at3 + len(old3):]
+open(dst, 'w').write(s)
+PY
+grep -q 'ring_hash_map3);' $O/hw.c || { echo "hw.c REO ring map patch missed" >&2; exit 1; }
+# Copy engines as the vendor host sets them up for the WCN6750 (qca-wifi-host-cmn ce_assignment.h host_ce_config_wlan_qca6750 and
+# target_ce_config_wlan_qca6750): WMI pipes CE2 (target->host) and CE3 (host->target) carry up to 3520 bytes, and the target->host
+# rings CE1 (HTT) and CE2 (WMI) have 64 and 32 receive buffers. The firmware's own engine CE8 (its copies out of host receive buffers,
+# wal_rx_fill_remote_pkt) shares the hardware with these and stalled with ath11k's QCA6390 values (2048 bytes, 512 buffers).
+rm -f $O/ce.c
+python3 - "$A/ce.c" "$O/ce.c" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+s = open(src).read()
+start = s.index('const struct ce_attr ath11k_host_ce_config_qca6390[] = {')
+end = s.index('};', start)
+block = s[start:end]
+def entry(name):
+    a = block.index(name); b = block.index('},', a); return a, b
+for name, edits in (('/* CE1: target->host HTT + HTC control */', [('.dest_nentries = 512,', '.dest_nentries = 64,')]),
+                    ('/* CE2: target->host WMI */', [('.src_sz_max = 2048,', '.src_sz_max = 3520,'), ('.dest_nentries = 512,', '.dest_nentries = 32,')]),
+                    ('/* CE3: host->target WMI (mac0) */', [('.src_sz_max = 2048,', '.src_sz_max = 3520,')])):
+    a, b = entry(name); e = block[a:b]
+    for old, new in edits:
+        assert e.count(old) == 1, (name, old); e = e.replace(old, new)
+    block = block[:a] + e + block[b:]
+s = s[:start] + block + s[end:]
+open(dst, 'w').write(s)
+PY
+grep -q '.src_sz_max = 3520,' $O/ce.c || { echo "ce.c vendor CE patch missed" >&2; exit 1; }
+python3 - "$O/hw.c" <<'PY'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+start = s.index('const struct ce_pipe_config ath11k_target_ce_config_wlan_qca6390[] = {')
+end = s.index('};', start)
+block = s[start:end]
+for pipe in (2, 3):
+    a = block.index('.pipenum = __cpu_to_le32(%d),' % pipe); b = block.index('},', a); e = block[a:b]
+    old = '.nbytes_max = __cpu_to_le32(2048),'
+    assert e.count(old) == 1, pipe
+    block = block[:a] + e.replace(old, '.nbytes_max = __cpu_to_le32(3520),') + block[b:]
+s = s[:start] + block + s[end:]
+open(path, 'w').write(s)
+PY
+grep -q 'nbytes_max = __cpu_to_le32(3520)' $O/hw.c || { echo "hw.c vendor CE patch missed" >&2; exit 1; }
 echo "staged ath11k sources: $PWD/$O"
