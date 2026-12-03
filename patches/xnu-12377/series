@@ -34,3 +34,6 @@ zzzzzzzzze-board-bluetooth-runtime-mount.patch
 # The platform sleep hook ArmCpu (UniXNU 2026-11-17) installs with platform-sleep=1: its definition and calls in ml_arm_sleep
 # (UniXNU-sheng sheng-platform-sleep.patch, osfmk/arm64/cpu.c only). Unset on this board; the kernel links ArmCpu again.
 zzzzzzzzzf-board-platform-sleep-hook.patch
+# Kernel events of the IEEE 802.11 class may take one mbuf cluster: the iOS 27 wifid waits for the 540-byte association
+# result (event 9) before it handles the link, and kev_post_msg refused it (EMSGSIZE), which delayed DHCP by about 70 s.
+zzzzzzzzzg-board-wifi-large-kernel-events.patch
