@@ -245,6 +245,38 @@ void pumpSends() {
     }
 }
 
+// Packets queued for the WPSS that do not leave for more than a second (restart13: a BDF download stalled after three chunks): the
+// edge's state to the kernel log every 2 s while it lasts. q queued, tx/rx FIFO head:tail and room, our channel's state and the
+// remote's intents (id:size, b busy).
+uint32_t gStaleIndices[4];   // the edge's indices the last restart found (and zeroed)
+void glinkStallReport() {
+    static uint64_t since, lastAt;
+    static uint32_t lastTx;
+    const uint64_t now = mach_absolute_time();
+    uint64_t ms = 0;
+    if (!gCount || gGlink.tx_messages != lastTx) {since = now; lastTx = gGlink.tx_messages; return;}
+    absolutetime_to_nanoseconds(now - since, &ms); ms /= 1000000;
+    if (ms < 1000) return;
+    uint64_t gap = 0;
+    absolutetime_to_nanoseconds(now - lastAt, &gap);
+    if (lastAt && gap < 2000000000ull) return;
+    lastAt = now;
+    char intents[96] = "";
+    const QcomGlinkChannel *c = gChannel;
+    if (c)
+        for (unsigned k = 0; k < QCOM_GLINK_MAX_REMOTE_INTENTS; ++k)
+            if (c->remote[k].valid) {
+                char e[20]; snprintf(e, sizeof e, " %x:%x%s", c->remote[k].id, c->remote[k].size, c->remote[k].busy ? "b" : "");
+                strlcat(intents, e, sizeof intents);
+            }
+    const QcomGlinkFifo &t = gGlink.tx, &r = gGlink.rx;
+    IOLog("wpss: glink stalled %llu ms: q %u (%u bytes) tx %x:%x room %u rx %x:%x avail %u msgs %u/%u dropped %u broken %u "
+          "ch up %u asked %u intents%s; restart found %x %x %x %x\n", ms, gCount, gCount ? gQueue[gHead].length : 0, *t.head, *t.tail, qcom_glink_tx_avail(&t),
+          r.data ? *r.head : 0, r.data ? *r.tail : 0, qcom_glink_rx_avail(&r), gGlink.rx_messages, gGlink.tx_messages, gGlink.dropped,
+          gGlink.broken, c ? c->up : 0, c ? c->intent_asked : 0, intents,
+          gStaleIndices[0], gStaleIndices[1], gStaleIndices[2], gStaleIndices[3]);
+}
+
 void serviceSmp2p() {
     if (!gP2p.in) {
         if (volatile uint8_t *in = item(kItemIn, nullptr)) gP2p.in = reinterpret_cast<volatile uint32_t *>(in);
@@ -460,6 +492,16 @@ void restartAfterFatal() {
     gLinkWasUp = false;
     IOLockLock(gLock); gHead = gCount = 0; IOLockUnlock(gLock);   // what was queued for the dead firmware
     if (gModuleState) gModuleState(gModuleContext, 0);
+    // The edge's FIFO indices (tx tail, tx head, rx tail, rx head) as at a fresh boot, while the WPSS is down: qcom_glink_init resets only
+    // the two this side writes, and the dead firmware's two would otherwise stand until the new firmware rewrites them; without the restart
+    // pauses the first poll right after ready could take a stale rx head for messages (restart13: the third restart's link stalled).
+    if (volatile uint8_t *desc = item(kItemGlinkDesc, nullptr)) {
+        volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(desc);
+        for (unsigned i = 0; i < 4; ++i) gStaleIndices[i] = d[i];
+        IOLog("wpss: restart glink indices were %x %x %x %x\n", d[0], d[1], d[2], d[3]);
+        for (unsigned i = 0; i < 4; ++i) d[i] = 0;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
     step(2);
     // outbound SMP2P back to a fresh start's values
     if (gStop >= 0) qcom_smp2p_update(&gP2p, gStop, 1, 0);
@@ -518,6 +560,7 @@ void service() {
     serviceSmp2p();
     serviceGlink();
     native_wpss_stats[15] = (native_wpss_stats[15] & ~(0xf << 20)) | (int32_t)((gCount & 0xf) << 20);
+    glinkStallReport();
 }
 
 // What the firmware partition holds for the WiFi processor, for the log: the WPSS, board data and regulatory names in image/ (and the
@@ -688,7 +731,10 @@ bool startGlink() {
     if (rc || !desc || !txf) {fail(StGlink, rc ? rc : -2); return false;}
     volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(desc);
     const QcomGlinkFifo tx = {&d[1], &d[0], txf, size}, rx = {&d[3], &d[2], nullptr, 0};
-    if (gInRestart) IOLog("wpss: glink items rc %d desc %p tx %p size %u\n", rc, desc, txf, size);
+    if (gInRestart) {
+        volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(desc);
+        IOLog("wpss: glink items rc %d desc %p tx %p size %u, indices %x %x %x %x\n", rc, desc, txf, size, d[0], d[1], d[2], d[3]);
+    }
     qcom_glink_init(&gGlink, tx, rx, kickGlink, nullptr);
     static const QcomGlinkClient client = {channelState, channelReceive};
     gChannel = qcom_glink_channel(&gGlink, "IPCRTR", kIntentSize, kIntents, gIntents, &client, nullptr, 0);
