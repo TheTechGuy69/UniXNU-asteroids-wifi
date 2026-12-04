@@ -55,6 +55,8 @@ struct nw_board {
 /* Ath11kWifi: one QRTR packet from the WPSS, on the wireless worker (the board queues them and calls this from its poll). */
 void nw_wifi_qrtr_rx(const void *packet, size_t len);
 void nw_wifi_qrtr_down(void);
+void nw_wifi_qrtr_up(void);
+void nw_wifi_debug_mask(unsigned mask);   /* the router link is back (a restarted WPSS): the endpoint again, with our HELLO */
 /* Ath11kWifi: a scan of every channel without a control client (the board's self-test), on the wireless worker; 0 when started. */
 int nw_wifi_self_scan(void);
 void nw_fw_diag_dump(unsigned skip, unsigned count);  /* logs the firmware's last diag records (see src/nw_debug.c) */

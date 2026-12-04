@@ -66,6 +66,7 @@ WEAK volatile uint32_t native_wifi_text_n;
 WEAK char native_wifi_note[128][112];
 WEAK volatile uint32_t native_wifi_note_n;
 WEAK volatile uint64_t nw_wifi_where[4];
+WEAK volatile uint64_t nw_wifi_wait[3];
 WEAK volatile uint32_t native_dpu_stats[20];
 WEAK volatile uint32_t native_touch_jitter[3];
 WEAK volatile uint32_t native_touch_hold[14];

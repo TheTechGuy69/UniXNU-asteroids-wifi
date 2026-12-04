@@ -145,9 +145,13 @@ extern unsigned lx_irq_backstop_ms;
 unsigned lx_next_wait_ms(unsigned maximum);
 int net_ratelimit(void);
 void lx_idle(unsigned int ms);   /* nothing ready: let the clock advance and device events arrive */
+/* The innermost wait the dispatcher is in, for a hang: [0] the source file's name (a pointer into the module), [1] its line, [2] when. */
+extern volatile uint64_t nw_wifi_wait[3];
+#define LX_WAIT_MARK() (nw_wifi_wait[0] = (uint64_t)(uintptr_t)__FILE__, nw_wifi_wait[1] = __LINE__, nw_wifi_wait[2] = lx_now_ms())
 #define wait_event_timeout(w, cond, tmo_j) ({ \
     unsigned long _end = (unsigned long)lx_now_ms() + (tmo_j); long _r; (void)(w); \
     for (;;) { \
+      LX_WAIT_MARK(); \
       unsigned long _now = (unsigned long)lx_now_ms(); \
       if (cond) { _r = time_before(_now, _end) ? (long)(_end - _now) : 1; break; } \
       if (time_after_eq(_now, _end)) { _r = 0; break; } \
@@ -155,7 +159,7 @@ void lx_idle(unsigned int ms);   /* nothing ready: let the clock advance and dev
     } _r; })
 /* The condition may have side effects (a command is sent when it is evaluated): it is evaluated once per round, and never again after the wait ends. */
 #define wait_event_timeout_once(w, cond, tmo_j) wait_event_timeout(w, cond, tmo_j)
-#define wait_event(w, cond) ({ (void)(w); while (!(cond)) { if (!lx_pump()) lx_idle(1); } })
+#define wait_event(w, cond) ({ (void)(w); while (!(cond)) { LX_WAIT_MARK(); if (!lx_pump()) lx_idle(1); } })
 #define wait_event_interruptible(w, cond) ({ wait_event(w, cond); 0; })
 #define wait_event_interruptible_timeout(w, cond, t) wait_event_timeout(w, cond, t)
 struct completion { unsigned done; };

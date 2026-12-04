@@ -124,6 +124,7 @@ extern volatile uint32_t native_wifi_note_n __attribute__((weak_import));
 extern int native_ufs_extra_fault(uint32_t *) __attribute__((weak_import));
 extern struct {uint32_t stage, scans, frames, beacons, bss_seen; int last_err;} nw_wifi_stats __attribute__((weak_import));
 extern volatile uint64_t nw_wifi_where[4] __attribute__((weak_import));
+extern volatile uint64_t nw_wifi_wait[3] __attribute__((weak_import));
 extern volatile uint32_t native_dpu_stats[20] __attribute__((weak_import));
 extern volatile uint32_t native_touch_jitter[3] __attribute__((weak_import));
 extern volatile uint32_t native_touch_hold[14] __attribute__((weak_import));
@@ -1368,6 +1369,15 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              native_wlan_stats[6], native_wlan_stats[7], native_wlan_stats[8], native_wlan_stats[9], native_wlan_stats[10], native_wlan_stats[11],
              native_wlan_stats[12], native_wlan_stats[13], native_wlan_stats[14], native_wlan_stats[15]);
     at = put(out, at, cap, row, sizeof row);
+    // the module's dispatcher (kind 1 irq, 2 timer, 3 work, 4 poll, 5 tasklet, 0 idle; fn relative to lx_now_ms) and its innermost wait (a mutex: no file,
+    // line = the caller relative to lx_now_ms)
+    if (&nw_wifi_where && &nw_wifi_wait) {
+      const char *file = (const char *)(uintptr_t)nw_wifi_wait[0];
+      snprintf(row, sizeof row, "[wlan-where] kind=%llu fn=%llx depth=%llu ms=%llu | wait %s:%llx since %llu", (unsigned long long)nw_wifi_where[0],
+               (unsigned long long)nw_wifi_where[1], (unsigned long long)nw_wifi_where[2], (unsigned long long)nw_wifi_where[3], file ? file : "mutex",
+               (unsigned long long)nw_wifi_wait[1], (unsigned long long)nw_wifi_wait[2]);
+      at = put(out, at, cap, row, sizeof row);
+    }
     if (&nw_wifi_stats) {
       snprintf(row, sizeof row, "[wlan-nw] stage=%u scans=%u frames=%u beacons=%u networks=%u err=%d", nw_wifi_stats.stage, nw_wifi_stats.scans,
                nw_wifi_stats.frames, nw_wifi_stats.beacons, nw_wifi_stats.bss_seen, nw_wifi_stats.last_err);

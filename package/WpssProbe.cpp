@@ -42,6 +42,13 @@ extern "C" int boot_log_export_put(uint32_t, uint32_t, uint32_t, const void *, u
 // The WPSS memory dump after a fatal error: [0] stage (1 wanted, 2 stop asked, 3 shut down, 4 mapped, 5 exported; negative: failed there),
 // [1] status, [2] KiB exported, [3] ms from the fatal error to the end. asteroids_wifi_quiet: the WiFi worker stopped touching the chip.
 extern "C" {volatile int32_t asteroids_wpss_dump[4]; volatile int asteroids_wifi_quiet;}
+// The WPSS restart after a fatal error (wifi-restart=0: off, the WPSS then stays down): [0] restarts begun, [1] restarts finished (the
+// WPSS ready again and its GLINK edge set up), [2] status of the last (0 or the failed step's error), [3] ms from the fatal error to ready.
+extern "C" {volatile int32_t asteroids_wpss_restart[4];}
+// The step the restart is in: the WiFi worker logs each change. wifi-restart-pace=MS (default 0) pauses after each step, so the log's
+// 2 s slots show the last one reached (for a hang during the restart). 1 shutdown done, 2 link down sent, 3 SMP2P reset, 4 load state off,
+// 5 load state on, 6 proxy votes, 7 image loaded and started, 8 ready, 9 GLINK up.
+extern "C" {volatile int32_t asteroids_wpss_restart_step;}
 
 namespace {
 namespace R = asteroids_remote;
@@ -74,6 +81,8 @@ int gStop = -1, gWlanOut = -1, gWakeOut = -1, gPowerSaveOut = -1;
 uint32_t gSlave;
 bool gHandedOver, gRunning;
 uint64_t gFatalAt;
+unsigned gRestart = 1;
+bool gRestartPending, gInRestart;
 QcomGlink gGlink;
 bool gGlinkStarted;
 QcomGlinkChannel *gChannel;
@@ -302,15 +311,13 @@ void replay() {
 // alone), and scripts/pull-asteroids-log.py fetches it as wpss-minidump.bin. First the WiFi worker must have quiesced the module (up to 5 s).
 // Purpose: wal_rx_fill_remote_pkt's copy engine state (its channel table, CE8 ring and error record) when the copy never completed.
 void dumpAfterFatal() {
-    static bool done;
-    if (done || asteroids_wpss_dump[0] != 1) return;
-    unsigned want = 1;
+    if (asteroids_wpss_dump[0] != 1) return;
+    unsigned want = gRestart ? 0 : 1;   // the dump is ciphertext anyway (dump1, md4): only on request when the WPSS restarts
     PE_parse_boot_argn("wifi-dump", &want, sizeof want);
-    if (!want) {done = true; asteroids_wpss_dump[0] = -1; return;}
+    if (!want && !gRestart) {asteroids_wpss_dump[0] = -1; return;}
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - gFatalAt, &ns);
     if (!asteroids_wifi_quiet && ns < 5000000000ull) return;   // again on the next round
-    done = true;
     auto finish = [](int stage, int status) {
         uint64_t n = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - gFatalAt, &n);
@@ -325,6 +332,8 @@ void dumpAfterFatal() {
     R::pasShutdown(kPasWpss);
     gRunning = false;
     asteroids_wpss_dump[0] = 3;
+    if (gRestart) gRestartPending = true;
+    if (!want) {finish(3, 0); return;}
     // The full carveout reads as ciphertext from this side (dump1: no page matched the image), so the export is the minidump instead
     // (Linux qcom_common.c qcom_minidump): SMEM item 602, the global table (status, revision, enabled, subsystem count, then per subsystem
     // status, enabled, encryption status, encryption required, region count, regions base pointer), each subsystem's region table
@@ -422,9 +431,87 @@ void dumpAfterFatal() {
     if (copies) IOFreeData(copies, kCopyBytes);
     finish(status ? -5 : 5, status ? status : (int32_t)(haveToc ? tocSize : 0xfff));
 }
+// The WPSS again after a fatal error, as Linux's remoteproc recovery does for a crashed q6v5_pas (rproc_trigger_recovery: stop, then
+// start): the GLINK edge goes away (the module's router link down, so ath11k's QMI client sees its server leave and sets RECOVERY), the
+// stop bit is cleared and the AOSS load state toggled, then the same load, authenticate-and-reset and ready wait as the first start
+// (with the proxy votes until handover) and a fresh GLINK edge. The firmware's slave-kernel item still shows the dead firmware's bits
+// (fatal, ready, handover) until the new one rewrites it, so ready counts only with the fatal bit clear, and the handover only after that.
+int openAndBoot(const char *chosen);
+bool startGlink();
+void wlanReset(unsigned ms);
+void restartAfterFatal() {
+    unsigned pace = 0;
+    PE_parse_boot_argn("wifi-restart-pace", &pace, sizeof pace);
+    auto step = [pace](int n) {asteroids_wpss_restart_step = n; IOLog("wpss: restart step %d\n", n); if (pace) IOSleep(pace);};
+    step(1);
+    gRestartPending = false;
+    gInRestart = true;
+    asteroids_wpss_restart[0] = asteroids_wpss_restart[0] + 1;
+    auto done = [](int status) {
+        uint64_t n = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - gFatalAt, &n);
+        asteroids_wpss_restart[2] = status; asteroids_wpss_restart[3] = (int32_t)(n / 1000000);
+        if (!status) asteroids_wpss_restart[1] = asteroids_wpss_restart[1] + 1;
+        gInRestart = false;
+    };
+    // the edge and the router link
+    gGlinkStarted = false;
+    gChannel = nullptr;
+    gLinkWasUp = false;
+    IOLockLock(gLock); gHead = gCount = 0; IOLockUnlock(gLock);   // what was queued for the dead firmware
+    if (gModuleState) gModuleState(gModuleContext, 0);
+    step(2);
+    // outbound SMP2P back to a fresh start's values
+    if (gStop >= 0) qcom_smp2p_update(&gP2p, gStop, 1, 0);
+    const int wlan[3] = {gWlanOut, gWakeOut, gPowerSaveOut};
+    for (int e : wlan) if (e >= 0) qcom_smp2p_update(&gP2p, e, 0xffffffffu, 0);
+    kickSmp2p();
+    step(3);
+    R::qmp("{class: image, res: load_state, name: wpss, val: off}");
+    unsigned wlreset = 100;  // wifi-restart-wlreset=0: the chip's WLAN reset left alone
+    PE_parse_boot_argn("wifi-restart-wlreset", &wlreset, sizeof wlreset);
+    if (wlreset) {wlanReset(wlreset); IOLog("wpss: restart wl_en pulsed low %u ms\n", wlreset);}
+    step(4);
+    int rc = R::qmp("{class: image, res: load_state, name: wpss, val: on}");
+    if (rc) {fail(StLoadState, rc); done(-StLoadState); return;}
+    step(5);
+    if ((rc = R::voteRails("cx.lvl", "mx.lvl", kLevelProxy, kLevelProxy))) {fail(StRails, rc); done(-StRails); return;}
+    step(6);
+    gHandedOver = true;   // the dead firmware's handover bit is still there: not before the new firmware is ready
+    gRunning = true;
+    char chosen[80] = "";
+    const bool have = PE_parse_boot_argn("wifi-fw", chosen, sizeof chosen) && chosen[0];
+    if ((rc = openAndBoot(have ? chosen : nullptr))) {
+        fail(StStarted, rc); gRunning = false; R::voteRails("cx.lvl", "mx.lvl", 0, 0); done(-StStarted); return;
+    }
+    stage(StStarted);
+    asteroids_wpss_restart_step = 7;
+    IOLog("wpss: restart step 7 (image started)\n");
+    const bool ready = R::waitUntil(10000, [](void *) {serviceSmp2p(); return (gSlave & kReady) && !(gSlave & kFatal);}, nullptr);
+    if (!ready) {
+        readCrashReason();
+        fail(StReady, -60);
+        R::pasShutdown(kPasWpss);
+        gRunning = false;
+        R::voteRails("cx.lvl", "mx.lvl", 0, 0);
+        done(-StReady);
+        return;
+    }
+    stage(StReady);
+    step(8);
+    gHandedOver = false;
+    serviceSmp2p();
+    if (!startGlink()) {IOLog("wpss: restart glink failed\n"); done(-StGlink); return;}
+    asteroids_wpss_restart_step = 9;
+    IOLog("wpss: restart step 9 (glink up)\n");
+    asteroids_wpss_dump[0] = 0;   // the next fatal error is noticed again
+    done(0);
+}
 void service() {
+    if (gRestartPending && !gInRestart) restartAfterFatal();
     if (!gRunning) return;
     dumpAfterFatal();
+    if (gRestartPending && !gInRestart) restartAfterFatal();
     if (!gRunning) return;
     replay();
     native_wpss_stats[2] = native_wpss_stats[2] + 1;
@@ -523,6 +610,25 @@ void wlanEnable() {
     native_wpss_wlen[2] = want | 0x100;
     map->release();
 }
+// A WPSS restart: the WCN6750's WLAN side held in reset (low) for ms while the WPSS is down, then out of it, so the new firmware meets
+// the chip as at power-on instead of in the dead firmware's state. [3] counts the pulses.
+void wlanReset(unsigned ms) {
+    IODeviceMemory *memory = IODeviceMemory::withRange(kTlmm + kWlEnPin * 0x1000ull, 0x1000);
+    IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (memory) memory->release();
+    if (!map) return;
+    volatile uint32_t *pin = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+    pin[0] = 1u << 9;
+    pin[1] = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    IOSleep(ms);
+    pin[1] = 2;
+    __asm__ volatile("dsb sy" ::: "memory");
+    IOSleep(50);
+    native_wpss_wlen[1] = (pin[0] & 0xffff) | (pin[1] & 0xffff) << 16;
+    native_wpss_wlen[3] = native_wpss_wlen[3] + 1;
+    map->release();
+}
 bool start() {
     wlanEnable();
     if (native_wpss_stats[3] > 0) {fail(StSmp2p, -114); return false;}  // running already (a bootloader started it): left alone
@@ -582,12 +688,15 @@ bool startGlink() {
     if (rc || !desc || !txf) {fail(StGlink, rc ? rc : -2); return false;}
     volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(desc);
     const QcomGlinkFifo tx = {&d[1], &d[0], txf, size}, rx = {&d[3], &d[2], nullptr, 0};
+    if (gInRestart) IOLog("wpss: glink items rc %d desc %p tx %p size %u\n", rc, desc, txf, size);
     qcom_glink_init(&gGlink, tx, rx, kickGlink, nullptr);
     static const QcomGlinkClient client = {channelState, channelReceive};
     gChannel = qcom_glink_channel(&gGlink, "IPCRTR", kIntentSize, kIntents, gIntents, &client, nullptr, 0);
     if (!gChannel) {fail(StGlink, -12); return false;}
     gGlinkStarted = true;
+    if (gInRestart) IOLog("wpss: glink channel opened\n");
     serviceGlink();
+    if (gInRestart) IOLog("wpss: glink first poll done (rx %u tx %u)\n", (unsigned)gGlink.rx_messages, (unsigned)gGlink.tx_messages);
     return true;
 }
 }  // namespace
@@ -596,6 +705,7 @@ extern "C" void asteroids_wpss_run(void) {
     gMode = 0;
     PE_parse_boot_argn("wifi", &gMode, sizeof gMode);
     if (!gMode || native_wpss_stats[0]) return;
+    PE_parse_boot_argn("wifi-restart", &gRestart, sizeof gRestart);
     survey();
     stage(StSurveyed);
     if (gMode < 2) return;

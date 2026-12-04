@@ -155,6 +155,7 @@ void lx_mutex_lock(struct mutex *mutex) {
   /* One executor: locked control work is deferred at dispatch, so contention means a recursive acquisition (an invalid
    * callback/IO role). With threads the holder is another thread unless it is this one. */
   BUG_ON(!threaded() || mutex->owner == lx_thread_self());
+  nw_wifi_wait[0] = 0; nw_wifi_wait[1] = (uint64_t)((uintptr_t)__builtin_return_address(0) - (uintptr_t)lx_now_ms); nw_wifi_wait[2] = lx_now_ms();
   while (!lx_mutex_trylock(mutex)) lx_idle(1);
 }
 void lx_mutex_unlock(struct mutex *mutex) {
@@ -341,10 +342,12 @@ int lx_timer_mod(struct timer_list *t, unsigned long exp) {
   lx_queue_delayed_on(system_bh_wq, &t->d, (long)(exp - now) > 0 ? exp - now : 0); return was; }
 int lx_timer_del(struct timer_list *t) { return lx_cancel_delayed(&t->d); }
 int lx_timer_del_sync(struct timer_list *t) { return lx_cancel_delayed_sync(&t->d); }
+static void where(int kind, const void *fn);
 static void tasklet_tramp(struct work_struct *w) {
   struct tasklet_struct *t = container_of(w, struct tasklet_struct, w);
   if (t->disabled || !t->pending) return;
   t->pending = false;
+  where(5, t->legacy ? (const void *)t->legacy : (const void *)t->func);   /* the tasklet itself, not this trampoline */
   if (t->legacy) t->legacy(t->data); else if (t->func) t->func(t); }
 void lx_tasklet_init(struct tasklet_struct *t, void (*callback)(struct tasklet_struct *), void (*legacy)(unsigned long), unsigned long data) {
   INIT_WORK(&t->w, tasklet_tramp); t->func = callback; t->legacy = legacy; t->data = data; t->disabled = 0; t->pending = false;
@@ -409,6 +412,7 @@ unsigned lx_next_wait_ms(unsigned maximum) {
 
 void lx_irq_raise_all(void);
 volatile uint64_t nw_wifi_where[4];
+volatile uint64_t nw_wifi_wait[3];
 static void where(int kind, const void *fn) {
   nw_wifi_where[0] = kind; nw_wifi_where[1] = fn ? (uint64_t)((uintptr_t)fn - (uintptr_t)lx_now_ms) : 0;
   nw_wifi_where[2] = g_depth; nw_wifi_where[3] = lx_now_ms(); }

@@ -78,6 +78,10 @@ static int g_endpoint;
 void nw_ahb_qrtr_start(void) { if (!g_endpoint) { g_endpoint = 1; nw_qrtr_set_endpoint(qrtr_xmit, NULL); } }
 void nw_wifi_qrtr_rx(const void *packet, size_t len) { nw_qrtr_rx(packet, len); }
 void nw_wifi_qrtr_down(void) { if (g_endpoint) { g_endpoint = 0; nw_qrtr_endpoint_down(); } }
+void nw_wifi_qrtr_up(void) { nw_ahb_qrtr_start(); }
+/* The board widens ath11k's debug output (a WPSS restart: QMI and boot). */
+extern unsigned int ath11k_debug_mask;
+void nw_wifi_debug_mask(unsigned mask) { ath11k_debug_mask |= mask; }
 
 /* Register windows: the chip's (from QMI's device information, ath11k_qmi_request_device_info) mapped by the board. */
 void *lx_ioremap(phys_addr_t pa, size_t n) { return nw_board && nw_board->map_phys ? nw_board->map_phys(pa, n) : NULL; }

@@ -46,6 +46,8 @@ extern "C" int32_t asteroids_wpss_smp2p_send(unsigned entry, uint32_t message);
 extern "C" int32_t asteroids_wpss_soc_wake_in(void);
 extern "C" volatile int asteroids_wifi_quiet;
 extern "C" volatile int32_t asteroids_wpss_dump[4];
+extern "C" volatile int32_t asteroids_wpss_restart[4];   // WpssProbe.cpp: begun, finished, last status, ms from the fatal error
+extern "C" volatile int32_t asteroids_wpss_restart_step;  // WpssProbe.cpp: the restart's current step (logged on each change)
 extern "C" void asteroids_wpss_kick(void);
 extern "C" int asteroids_wpss_aop(const char *message);
 extern "C" int32_t asteroids_wpss_aop_result(void);
@@ -87,6 +89,7 @@ void stage(int value) {native_wlan_stats[0] = value;}
 uint64_t nowNs() {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns;}
 
 // ---- log ----
+uint64_t gLoudUntilMs;  // after a WPSS fatal error: every line (not the firmware's records) also in the kernel's message buffer
 void pLog(int level, const char *line) {
     if (!native_wlan_lines) {IOLog("wifi: %s\n", line); return;}  // before the Wi-Fi worker (the sleep clock at the WPSS start)
     // the per-channel and per-frame debug lines would push the start-up out of the ring
@@ -102,7 +105,7 @@ void pLog(int level, const char *line) {
     if (!first) first = now;
     const uint32_t i = __atomic_fetch_add(&native_wlan_lines_n, 1u, __ATOMIC_RELAXED) % kLines;
     snprintf(native_wlan_lines + i * kLineBytes, kLineBytes, "%u %d %.100s", static_cast<uint32_t>(now - first), level, line);
-    if (level <= 4) IOLog("wifi: %s\n", line);  // warnings and errors also in the kernel's message buffer
+    if (level <= 4 || (now < gLoudUntilMs && strncmp(line, "fwd", 3))) IOLog("wifi: %s\n", line);  // warnings and errors also in the kernel's message buffer
 }
 void logf(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void logMapping(const char *what, const volatile void *va);
@@ -238,7 +241,7 @@ void smmuWr(void *ctx, unsigned o, uint32_t v) {
 // What maps each WLAN stream (every stream-match group that covers it) and the state of its context bank, for the log; the banks seen
 // are kept for faultReport().
 IOMemoryMap *gSmmuMap;
-uint32_t gBanks[4], gBankCount, gPages;
+uint32_t gBanks[4], gBankCount, gPages, gBypassBank = ~0u;
 void describeStreams(const struct smmu_io &io, const char *when) {
     const uint32_t idr0 = smmuRd(io.ctx, 0x20), idr1 = smmuRd(io.ctx, 0x24);
     unsigned count = idr0 & 255;
@@ -308,7 +311,38 @@ bool setupSmmu() {
     native_wlan_stats[9] = result;
     describeStreams(io, "after");
     gSmmuMap = map;  // kept for the fault reports
+    gBypassBank = bypassBank;
     return (result & 1) != 0;
+}
+// A WPSS restart (PAS shutdown, then authenticate-and-reset) may hand the WLAN streams back to the boot loader's mapping (0x1401 in its
+// translating bank 70, whose tables know nothing of the DMA window): the new firmware's first DMA would then fault or stall there. Each
+// WLAN stream's exact stream-match group is checked and pointed at the pass-through bank again; a missing one is set up again.
+// Returns the number of repairs.
+unsigned smmuGuard(const char *when, bool describe) {
+    if (!gSmmuMap || gBypassBank == ~0u) return 0;
+    struct smmu_io io = {reinterpret_cast<void *>(gSmmuMap->getVirtualAddress()), smmuRd, smmuWr};
+    if (describe) describeStreams(io, when);
+    unsigned count = smmuRd(io.ctx, 0x20) & 255, repairs = 0;
+    if (count > 128) count = 128;
+    for (uint16_t stream : kStreams) {
+        unsigned slot = ~0u;
+        for (unsigned i = 0; i < count && slot == ~0u; ++i)
+            if (smmuRd(io.ctx, 0x800 + 4 * i) == (0x80000000u | stream)) slot = i;
+        if (slot == ~0u) {
+            struct smmu_plan plan = smmu_plan_bypass(&io, stream, gArena.pa, gArena.bytes);
+            const char *e = plan.error ? plan.error : smmu_configure_bypass(&io, &plan, stream);
+            logf(3, "wifi: smmu %s: stream %x had no stream-match group; set up again: %s", when, stream, e ? e : "ok");
+            ++repairs;
+            continue;
+        }
+        const uint32_t s2cr = smmuRd(io.ctx, 0xc00 + 4 * slot);
+        if (s2cr == gBypassBank) continue;
+        smmuWr(io.ctx, 0xc00 + 4 * slot, gBypassBank);
+        logf(3, "wifi: smmu %s: stream %x smr[%u] s2cr %08x -> %08x (pass-through bank %u again)", when, stream, slot, s2cr,
+             smmuRd(io.ctx, 0xc00 + 4 * slot), gBypassBank);
+        ++repairs;
+    }
+    return repairs;
 }
 
 // ---- the chip's supplies: what icnss2 switches on before WLAN (stock devicetree, qcom,wcn6750: vdd-cx-mx smpb3 968-1040 mV,
@@ -319,7 +353,8 @@ bool setupSmmu() {
 constexpr uint64_t kRscDrv = 0x17a20000, kRscTcs = 0xd00, kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;
 constexpr uint64_t kSpmiCore = 0xc400000, kSpmiObsrvr = 0xc440000, kSpmiChnls = 0xc500000, kSpmiCnfg = 0xc42d000;
 struct Vrm {const char *name; uint32_t millivolts;};
-constexpr Vrm kVrms[] = {{"smpb3", 968}, {"smpb1", 1856}, {"smpb2", 1256}};
+constexpr unsigned kCxFloorMv = 968;  // icnss2's qcom,vdd-cx-mx-config minimum: the firmware's CPR value never takes CX below it
+constexpr Vrm kVrms[] = {{"smpb3", kCxFloorMv}, {"smpb1", 1872}, {"smpb2", 1256}};  // smpb1 at the stock init voltage (1872 mV)
 volatile uint32_t *mapRegs(uint64_t base, uint64_t size, IOMemoryMap **keep) {
     IODeviceMemory *memory = IODeviceMemory::withRange(base, size);
     IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
@@ -477,10 +512,23 @@ void linkRx(void *, const uint8_t *data, uint32_t length) {
     wakeWorker();
 }
 void linkState(void *, int up) {
-    if (up) gLinkUp = 1; else gLinkDown = 1;
+    if (up) gLinkUp = 1;
+    else {
+        // The WPSS went away (WpssProbe.cpp's restart): what it sent and the worker has not taken yet is dropped; what the next
+        // firmware sends queues after the link-down mark.
+        IOLockLock(gRxLock);
+        while (gRxCount) {const RxPacket p = gRx[gRxHead]; gRxHead = (gRxHead + 1) % kRxQueue; gRxCount--; IOFreeData(p.data, p.length);}
+        IOLockUnlock(gRxLock);
+        gLinkDown = 1; gLinkUp = 0;
+    }
     wakeWorker();
 }
+bool gRestarted;   // a link down was handled: the next link up sets the endpoint again (the first one is ath11k's rproc boot)
 void drainRx() {
+    // Order matters after a WPSS restart: the old link's end (ath11k's QMI client sees its server leave), then the new link's
+    // endpoint, then what the new firmware sent.
+    if (gLinkDown) {gLinkDown = 0; logf(5, "wifi: qrtr link down"); nw_wifi_qrtr_down(); gRestarted = true;}
+    if (gRestarted && gLinkUp) {gLinkUp = 0; gRestarted = false; logf(5, "wifi: qrtr link up again"); nw_wifi_qrtr_up(); logf(5, "wifi: qrtr hello sent");}
     for (;;) {
         IOLockLock(gRxLock);
         if (!gRxCount) {IOLockUnlock(gRxLock); break;}
@@ -491,7 +539,6 @@ void drainRx() {
         nw_wifi_qrtr_rx(p.data, p.length);
         IOFreeData(p.data, p.length);
     }
-    if (gLinkDown) {gLinkDown = 0; nw_wifi_qrtr_down();}
 }
 
 // ---- platform callbacks ----
@@ -558,7 +605,9 @@ void publishMac(const uint8_t m[6], bool replace) {
 // Firmware files by name, each read once and kept for the boot. ath11k asks for board-2.bin, then bdwlan.b<board id> (the vendor's name,
 // in image/qca6750/ of the firmware partition), board.bin and regdb.bin; ath11k sends an ELF as such. wifi-bdf=PATH names the board data file in
 // the firmware partition; an owner-installed file below /private/var/firmware/ath11k/WCN6750/hw1.0 wins over both.
-struct FwCache {char name[24]; uint8_t *data; size_t size; bool tried;} gFw[8];
+// A name that was not found stays not found (failed): a WPSS restart asks for the same files again, and must not reach VFS or the firmware
+// partition then (after the Data volume is up a lookup from the worker hung the restart in the board data step).
+struct FwCache {char name[24]; uint8_t *data; size_t size; bool tried, failed;} gFw[8];
 int readVfs(const char *name, uint8_t **data, size_t *size);
 int pFwGet(const char *path, const uint8_t **data, size_t *size) {
     const char *base = path;
@@ -575,7 +624,7 @@ int pFwGet(const char *path, const uint8_t **data, size_t *size) {
     FwCache *slot = nullptr;
     for (auto &f : gFw) if (f.tried && !strncmp(f.name, base, sizeof f.name)) {slot = &f; break;}
     if (!slot) for (auto &f : gFw) if (!f.tried) {slot = &f; strlcpy(f.name, base, sizeof f.name); f.tried = true; break;}
-    if (!slot) return -1;
+    if (!slot || slot->failed) return -1;
     if (!slot->data) {
         int error = readVfs(base, &slot->data, &slot->size);
         if (error) {
@@ -597,7 +646,7 @@ int pFwGet(const char *path, const uint8_t **data, size_t *size) {
         } else {
             logf(6, "wifi: firmware %s from Data, %zu bytes", base, slot->size);
         }
-        if (error) {native_wlan_stats[8] = native_wlan_stats[8] + (1 << 16); return -1;}
+        if (error) {slot->failed = true; native_wlan_stats[8] = native_wlan_stats[8] + (1 << 16); return -1;}
     }
     native_wlan_stats[8] = native_wlan_stats[8] + 1;
     *data = slot->data; *size = slot->size;
@@ -626,7 +675,12 @@ void applyCpr() {
     static uint32_t cprApplied;
     if (gSupplies && nw_wifi_cpr_mv && nw_wifi_cpr_mv != cprApplied && nw_wifi_cpr_mv >= 600 && nw_wifi_cpr_mv <= 1100) {
         cprApplied = nw_wifi_cpr_mv;
-        const Vrm cx = {"smpb3", cprApplied};
+        // Never below icnss2's floor (qcom,vdd-cx-mx-config min 968 mV; rail1 2026-12-03 voted 961 before); wifi-cx-mv raises it.
+        unsigned floorMv = kCxFloorMv;
+        PE_parse_boot_argn("wifi-cx-mv", &floorMv, sizeof floorMv);
+        if (floorMv < 968) floorMv = 968;
+        const Vrm cx = {"smpb3", cprApplied > floorMv ? cprApplied : floorMv};
+        logf(6, "wifi: cx vote %u mV (cpr %u, floor %u)", cx.millivolts, cprApplied, floorMv);
         voteVrms(&cx, 1);
     }
     // icnss2 does not vote that rail itself: it gives the voltage to the AOP's WLAN power domain controller, whose wake sequence
@@ -663,6 +717,7 @@ void *pMapPhys(uint64_t pa, size_t n) {
 int pQrtrSend(const void *packet, size_t len) {
     const int rc = asteroids_wpss_qrtr_send(packet, (uint32_t)len);
     if (!rc) native_wlan_stats[5] = native_wlan_stats[5] + 1;
+    else {static unsigned refused; if (++refused <= 20 || !(refused % 1000)) logf(4, "wifi: qrtr send of %zu bytes refused %d (%u so far)", len, rc, refused);}
     return rc ? -EAGAIN : 0;
 }
 int pRprocUp(unsigned waitMs) {
@@ -908,7 +963,7 @@ void wifiThread(void *, wait_result_t) {
     unsigned wmiMem = 1;  // wifi-wmi-mem=0: only log the firmware's host memory requests
     PE_parse_boot_argn("wifi-wmi-mem", &wmiMem, sizeof wmiMem);
     nw_wifi_wmi_mem = wmiMem;
-    unsigned idlePs = 1;  // wifi-idle-ps=0: the firmware never enters IMPS between scans (WMI_PDEV_PARAM_IDLE_PS_CONFIG 0)
+    unsigned idlePs = 0;  // IMPS off since rail1 (2026-12-03), with wifi-awake=0. wifi-idle-ps=0: the firmware never enters IMPS between scans (WMI_PDEV_PARAM_IDLE_PS_CONFIG 0)
     PE_parse_boot_argn("wifi-idle-ps", &idlePs, sizeof idlePs);
     nw_wifi_idle_ps = idlePs;
     PE_parse_boot_argn("wifi-debug", &board.debug_mask, sizeof board.debug_mask);  // ath11k's ATH11K_DBG_* bits
@@ -987,7 +1042,7 @@ void wifiThread(void *, wait_result_t) {
             // WPSS-chip link's power save, and a SoC wake vote): asked once and held (wifi-awake=0 skips). Without them the firmware
             // asserted in whalRecvDmaLeakRecovery/Detect at the first scan. Giving both back after each access, as icnss2 does, kept the
             // MAC from leaving IMPS (whal_wmac_transition_to_fw_control:1734).
-            unsigned awake = 1;
+            unsigned awake = 0;  // since awake1 (2026-12-03): no permanent votes, as mainline ath11k; scan and join work without them
             PE_parse_boot_argn("wifi-awake", &awake, sizeof awake);
             if (awake) {
                 const int32_t ep = asteroids_wpss_smp2p_send(2, 7);
@@ -1007,6 +1062,8 @@ void wifiThread(void *, wait_result_t) {
         static bool wpssDead;
         if (!wpssDead && native_wpss_stats[3] > 0 && (native_wpss_stats[3] & 1)) {
             wpssDead = true;
+            gLoudUntilMs = nowNs() / 1000000 + 180000;
+            nw_wifi_debug_mask(0x20 | 0x40);  // ATH11K_DBG_BOOT | ATH11K_DBG_QMI for the recovery
             logf(3, "wifi: WPSS fatal (slave %x)", native_wpss_stats[3]);
             logRings("fatal");
             nw_wifi_remote_dump();  // the receive buffer the firmware's failed copy (wal_rx_fill_remote_pkt) last named
@@ -1014,6 +1071,41 @@ void wifiThread(void *, wait_result_t) {
             asteroids_wifi_quiet = 1;   // WpssProbe.cpp waits for this before it shuts the WPSS down and dumps its memory
             asteroids_wpss_kick();
             fwdLeft = 240; fwdAt = pNow();
+        }
+        // The WPSS back after a restart (WpssProbe.cpp): the worker steps the module again. Its router link went down and up meanwhile
+        // (drainRx), so ath11k's QMI client sees its server leave and come back and runs its own crash recovery (ATH11K_FLAG_RECOVERY:
+        // QMI again, then ath11k_core_reconfigure_on_crash and mac80211's ieee80211_restart_hw, which restores the interface and the
+        // association).
+        static int32_t restartsSeen, restartFailSeen, stepSeen;
+        if (asteroids_wpss_restart_step != stepSeen) {
+            stepSeen = asteroids_wpss_restart_step;
+            logf(5, "wifi: WPSS restart step %d (dump stage %d, wpss stage %d)", stepSeen, asteroids_wpss_dump[0], native_wpss_stats[0]);
+            char when[16]; snprintf(when, sizeof when, "step %d", stepSeen);
+            smmuGuard(when, true);
+            faultReport();
+        }
+        // From the fatal error until the restart is through, the SMMU faults are reported each second; wifi-smmu-guard=MS also checks the
+        // WLAN streams' pass-through mapping that often (restart11: a restart leaves it alone, so by default only at the step changes).
+        static uint64_t guardAt, faultsAt;
+        static unsigned guardOn = 0;
+        static bool guardRead;
+        if (!guardRead) {guardRead = true; PE_parse_boot_argn("wifi-smmu-guard", &guardOn, sizeof guardOn);}
+        if (wpssDead || (stepSeen && stepSeen < 9)) {
+            const uint64_t t = nowNs() / 1000000;
+            if (guardOn && t >= guardAt) {guardAt = t + guardOn; smmuGuard("restart", false);}
+            if (t >= faultsAt) {faultsAt = t + 1000; faultReport();}
+        }
+        if (wpssDead && asteroids_wpss_restart[1] != restartsSeen) {
+            restartsSeen = asteroids_wpss_restart[1];
+            wpssDead = false;
+            asteroids_wifi_quiet = 0;
+            logf(5, "wifi: WPSS restarted (%d of %d), ready %d ms after the fatal error", asteroids_wpss_restart[1], asteroids_wpss_restart[0],
+                 asteroids_wpss_restart[3]);
+        }
+        if (asteroids_wpss_restart[2] && asteroids_wpss_restart[0] != restartFailSeen) {
+            restartFailSeen = asteroids_wpss_restart[0];
+            logf(3, "wifi: WPSS restart %d failed: %d (wpss stage %d error %d)", asteroids_wpss_restart[0], asteroids_wpss_restart[2],
+                 native_wpss_stats[0], native_wpss_stats[1]);
         }
         // The WPSS memory dump's progress (WpssProbe.cpp: [0] stage, [1] status, [2] KiB exported, [3] ms).
         static int32_t dumpSeen;
@@ -1046,7 +1138,8 @@ void wifiThread(void *, wait_result_t) {
         }
         if (autoJoin && powered && scanAsked && !gNetStarted) joinStep();   // with the network side, WifiNet joins (wifi-aj)
         if (!busy) {
-            const unsigned wait = nw_wifi_wait_ms(gIrqs ? 1000 : 1);
+            // quiet (the WPSS down or restarting): the module is not stepped, so its timers say nothing about when to look again
+            const unsigned wait = asteroids_wifi_quiet ? 50 : nw_wifi_wait_ms(gIrqs ? 1000 : 1);
             if (wait) waitWork(wait);
         }
         if ((n & 1023) == 0) native_wlan_stats[13] = (int32_t)(n >> 10);

@@ -94,9 +94,52 @@ start = s.index('.hw_rev = ATH11K_HW_WCN6750_HW10')
 at = s.index('.idle_ps = true,', start)
 assert at - start < 4000, "core.c wcn6750 idle_ps mark"
 s = s[:at] + '.idle_ps = false,' + s[at + len('.idle_ps = true,'):]
+# A WPSS restart: nothing may service the copy engines between the crash reconfiguration's ring teardown and ath11k_ce_init_pipes. The
+# board's interrupt backstop runs the CE handler whatever the CE interrupt enables say, and a CE tasklet that ran on a ring
+# ath11k_hal_srng_clear had zeroed (size 0: the tail never reaches the head) spun forever (restart8 2026-12-04). ahb.c's tasklet checks
+# nw_ce_quiesced; the DP interrupt groups go off too (ath11k_core_qmi_firmware_ready enables them again at its end).
+old = '\tmutex_lock(&ab->core_lock);\n\tath11k_thermal_unregister(ab);\n'
+assert s.count(old) == 1, "core.c reconfigure mark"
+s = s.replace(old, '\tnw_ce_quiesced = 1;\n\tath11k_hif_irq_disable(ab);\n' + old, 1)
+old = 'unsigned int ath11k_debug_mask;\n'
+assert s.count(old) == 1, "core.c debug mask mark"
+s = s.replace(old, old + 'extern int nw_ce_quiesced;\nint nw_ce_quiesced;\n', 1)
+old = '\tret = ath11k_ce_init_pipes(ab);\n\tif (ret) {\n\t\tath11k_err(ab, "failed to initialize CE: %d\\n", ret);\n\t\tgoto err_firmware_stop;\n\t}\n'
+assert s.count(old) == 1, "core.c ce init mark"
+s = s.replace(old, old + '\tnw_ce_quiesced = 0;\n', 1)
 open(dst, 'w').write(s)
 PY
 grep -q 'bdwlan.b%02x' $O/core.c || { echo "core.c patch missed" >&2; exit 1; }
+grep -q 'nw_ce_quiesced = 0' $O/core.c || { echo "core.c quiesce patch missed" >&2; exit 1; }
+# The CE tasklet leaves the engines alone while the crash reconfiguration has their rings down (core.c nw_ce_quiesced, above).
+rm -f $O/ahb.c
+python3 - "$A/ahb.c" "$O/ahb.c" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+s = open(src).read()
+old = '\tstruct ath11k_ce_pipe *ce_pipe = from_tasklet(ce_pipe, t, intr_tq);\n\n\tath11k_ce_per_engine_service(ce_pipe->ab, ce_pipe->pipe_num);\n'
+assert s.count(old) == 1, "ahb.c ce tasklet mark"
+new = ('\tstruct ath11k_ce_pipe *ce_pipe = from_tasklet(ce_pipe, t, intr_tq);\n\textern int nw_ce_quiesced;\n\n'
+       '\tif (nw_ce_quiesced)\n\t\treturn;\n\tath11k_ce_per_engine_service(ce_pipe->ab, ce_pipe->pipe_num);\n')
+s = s.replace(old, new, 1)
+open(dst, 'w').write(s)
+PY
+grep -q 'nw_ce_quiesced' $O/ahb.c || { echo "ahb.c patch missed" >&2; exit 1; }
+# The same for the WCN6750's CE tasklet, which is pcic.c's (the hybrid bus's MSI interrupts): the engine left alone, its interrupt
+# enabled again as usual so the disable depth stays balanced.
+rm -f $O/pcic.c
+python3 - "$A/pcic.c" "$O/pcic.c" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+s = open(src).read()
+old = '\tath11k_ce_per_engine_service(ce_pipe->ab, ce_pipe->pipe_num);\n\n\tenable_irq(ce_pipe->ab->irq_num[irq_idx]);\n'
+assert s.count(old) == 1, "pcic.c ce tasklet mark"
+new = ('\t{\n\t\textern int nw_ce_quiesced;\n\n\t\tif (!nw_ce_quiesced)\n\t\t\tath11k_ce_per_engine_service(ce_pipe->ab, ce_pipe->pipe_num);\n\t}\n'
+       '\n\tenable_irq(ce_pipe->ab->irq_num[irq_idx]);\n')
+s = s.replace(old, new, 1)
+open(dst, 'w').write(s)
+PY
+grep -q 'nw_ce_quiesced' $O/pcic.c || { echo "pcic.c patch missed" >&2; exit 1; }
 # The board gives IMPS back (nw_wifi_idle_ps; wifi-idle-ps, default 1) now that the SoC wake handshake and the sleep clock are in
 # place: the firmware sleeps between scans, as under the vendor host (on since wifi78; wifi-idle-ps=0 keeps it off).
 python3 - "$O/core.c" <<'PY'
