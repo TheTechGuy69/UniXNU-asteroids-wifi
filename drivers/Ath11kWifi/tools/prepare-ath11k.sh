@@ -107,8 +107,26 @@ s = s.replace(old, old + 'extern int nw_ce_quiesced;\nint nw_ce_quiesced;\n', 1)
 old = '\tret = ath11k_ce_init_pipes(ab);\n\tif (ret) {\n\t\tath11k_err(ab, "failed to initialize CE: %d\\n", ret);\n\t\tgoto err_firmware_stop;\n\t}\n'
 assert s.count(old) == 1, "core.c ce init mark"
 s = s.replace(old, old + '\tnw_ce_quiesced = 0;\n', 1)
+# A WPSS restart drops the association instead of restoring it: with the station restored by ieee80211_restart_hw (peer create, reorder
+# queue setup for every tid) the fresh firmware asserted in wal_ast_update_rx_entry_reorder_queue:3621 (restart14 2026-12-04). The
+# connection loss is queued before the restart and runs first (ieee80211_restart_work flushes the wiphy work before it reconfigures),
+# with ATH11K_FLAG_CRASH_FLUSH set again so its WMI commands fail at once instead of reaching the new firmware for a vdev and peer it
+# never had; mac.c's start clears the flag as the reconfiguration begins. The supplicant then joins again as after any link loss.
+old = '\t\t\tar->state = ATH11K_STATE_RESTARTING;\n\t\t\tath11k_core_halt(ar);\n\t\t\tieee80211_restart_hw(ar->hw);\n'
+assert s.count(old) == 1, "core.c restart_hw mark"
+s = s.replace(old, '\t\t\tar->state = ATH11K_STATE_RESTARTING;\n\t\t\tath11k_core_halt(ar);\n'
+              '\t\t\tset_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);\n'
+              '\t\t\tieee80211_iterate_active_interfaces_atomic(ar->hw, IEEE80211_IFACE_ITER_NORMAL, nw_recovery_drop_link, ab);\n'
+              '\t\t\tieee80211_restart_hw(ar->hw);\n', 1)
+old = 'static void ath11k_core_post_reconfigure_recovery(struct ath11k_base *ab)\n'
+assert s.count(old) == 1, "core.c post reconfigure mark"
+s = s.replace(old, 'static void nw_recovery_drop_link(void *data, u8 *mac, struct ieee80211_vif *vif)\n{\n'
+              '\tif (vif->type != NL80211_IFTYPE_STATION || !vif->cfg.assoc)\n\t\treturn;\n'
+              '\tath11k_info((struct ath11k_base *)data, "recovery: dropping the association of %pM instead of restoring it\\n", mac);\n'
+              '\tieee80211_connection_loss(vif);\n}\n\n' + old, 1)
 open(dst, 'w').write(s)
 PY
+grep -q nw_recovery_drop_link $O/core.c || { echo "core.c drop link patch missed" >&2; exit 1; }
 grep -q 'bdwlan.b%02x' $O/core.c || { echo "core.c patch missed" >&2; exit 1; }
 grep -q 'nw_ce_quiesced = 0' $O/core.c || { echo "core.c quiesce patch missed" >&2; exit 1; }
 # The CE tasklet leaves the engines alone while the crash reconfiguration has their rings down (core.c nw_ce_quiesced, above).
@@ -170,6 +188,11 @@ s = s.replace('#include "mac.h"\n', '#include "mac.h"\nvoid nw_board_mac(u8 *a);
 old2 = '\tret = ath11k_mac_config_mon_status_default(ar, true);\n'
 assert s.count(old2) == 1, "mac.c mon status mark"
 s = s.replace(old2, '\tret = 0; /* Ath11kWifi: no default monitor-status filter (see tools/prepare-ath11k.sh) */\n', 1)
+# The restart's reconfiguration begins: WMI goes to the new firmware again (core.c nw_recovery_drop_link set CRASH_FLUSH).
+old3 = '\tcase ATH11K_STATE_RESTARTING:\n\t\tar->state = ATH11K_STATE_RESTARTED;\n\t\tath11k_mac_wait_reconfigure(ab);\n'
+assert s.count(old3) == 1, "mac.c restarting mark"
+s = s.replace(old3, '\tcase ATH11K_STATE_RESTARTING:\n\t\tar->state = ATH11K_STATE_RESTARTED;\n\t\tath11k_mac_wait_reconfigure(ab);\n'
+              '\t\tclear_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);\n', 1)
 assert 'void nw_board_mac' in s
 open(dst, 'w').write(s)
 PY
