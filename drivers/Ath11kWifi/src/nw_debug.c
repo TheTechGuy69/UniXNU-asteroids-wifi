@@ -45,7 +45,8 @@ static unsigned nw_fwr_logged, nw_fwr_dropped;
 u32 nw_fwr_addr, nw_fwr_addr_hi, nw_fwr_cookie, nw_fwr_cookie_addr;
 static int nw_fwr_wanted(unsigned id) {
   return (id >= 759 && id <= 761) || (id >= 1096 && id <= 1102) || (id >= 1717 && id <= 1730) || (id >= 4875 && id <= 4912) ||
-         (id >= 5559 && id <= 5561) || (id >= 5642 && id <= 5645); }
+         (id >= 5559 && id <= 5561) || (id >= 5642 && id <= 5645) ||
+         id == 783 || id == 1969; /* whalEnableDSS, WAL_COEX_SLEEP */ }
 void nw_fw_diag(const void *data, unsigned long len) {
   unsigned burst = 0;
   const u8 *p = data;
