@@ -56,6 +56,7 @@ volatile uint32_t native_cpufreq_throttle[9];
 extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 uint64_t sheng_cpu_idle_mach(int cpu);
+extern "C" void cpu_top_sample(void);   // CpuTopProbe.cpp: CPU time per process for the boot log, every 10 s
 }
 
 namespace {
@@ -197,8 +198,10 @@ void governorThread(void *, wait_result_t) {
     uint32_t submits = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0, recent = 0;
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
     uint32_t changes[3] = {};
+    unsigned topTicks = 0;
     for (;;) {
         IOSleep(16);
+        if (++topTicks >= 625) {topTicks = 0; cpu_top_sample();}
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;

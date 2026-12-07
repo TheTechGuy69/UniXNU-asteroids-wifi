@@ -230,6 +230,7 @@ extern volatile uint32_t native_adreno_table_pages[4] __attribute__((weak_import
 extern volatile uint32_t native_adreno_recovery[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recovery_fault[5] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_hang_power[4][12] __attribute__((weak_import));
+extern unsigned cpu_top_rows(char rows[][160], unsigned max) __attribute__((weak_import));   // CpuTopProbe.cpp
 extern volatile uint32_t *native_adreno_perf __attribute__((weak_import));   // [0..31] PASS totals, [32] long-job captures, [33..] the capture
 extern unsigned NativeAdrenoGpuContextInputBits(void) __attribute__((weak_import));
 extern volatile uint32_t native_adreno_mount_fail[4] __attribute__((weak_import));
@@ -784,6 +785,12 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              &native_adreno_recovery_fault ? native_adreno_recovery_fault[3] : 0, &native_adreno_recovery_fault ? native_adreno_recovery_fault[2] : 0,
              &native_adreno_recovery_fault ? native_adreno_recovery_fault[4] : 0);
     at = put(out, at, cap, row, sizeof row);
+  }
+  // [cpu top] CPU time per process (CpuTopProbe.cpp): the 12 with the most since they started, then the 12 busiest in the last minute.
+  if (&cpu_top_rows) {
+    static char top[8][160];
+    const unsigned n = cpu_top_rows(top, 8);
+    for (unsigned i = 0; i < n; ++i) at = put(out, at, cap, top[i], 160);
   }
   // [gpu hang power] the GPU around each of the first four hangs (NativeAdrenoPublish.cpp native_adreno_hang_power): busy share over
   // the last 500 ms hangcheck window (permille, GMU busy counter), the governor's level and MHz, its votes, longest vote and the time

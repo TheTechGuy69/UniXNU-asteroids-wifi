@@ -549,7 +549,7 @@ for header in ('ShengGmuVotesSource.h', 'ShengGmuCommandDbSource.h', 'ShengGmuSo
                'ShengZapFirmware.h'):
     require((gmu_gen / header).is_file(), 'build/sheng-gmu/' + header + ' is missing; run prepare-asteroids-gmu-votes.py and prepare-asteroids-gmu.py first')
 vote_flags = ('-I', str(KITS), '-I', str(soc_kit), '-I', str(hfi_kit), '-I', str(gmu_gen))
-for stem, extra in [('CpuFreqProbe', ()), ('PanelProbe', ()), ('AdspProbe', ()), ('WpssProbe', ()), ('BatteryProbe', ()), ('ButtonProbe', ()), ('TouchState', ()),
+for stem, extra in [('CpuFreqProbe', ()), ('CpuTopProbe', ()), ('PanelProbe', ()), ('AdspProbe', ()), ('WpssProbe', ()), ('BatteryProbe', ()), ('ButtonProbe', ()), ('TouchState', ()),
                     ('AsteroidsAudioProbe', ('-I', str(KITS), '-I', str(tfa_gen))),
                     ('AsteroidsTouchProbe', ('-I', str(geni), '-I', str(KITS))),
                     ('GpuPowerProbe', adreno_flags + vote_flags)]:
@@ -635,7 +635,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            KITS / 'AsteroidsWifi.cpp', KITS / 'AsteroidsWifiFiles.c',
            KITS / 'BluetoothProbe.cpp', KITS / 'BluetoothFirmware.c', KITS / 'BluetoothFirmware.h', KITS / 'WcnPower.h',
            KITS / 'AppsSmmuLock.h', KITS / 'AsteroidsGeniUart.c', KITS / 'AsteroidsGeniUart.h',
-           *kit_sources, *[KITS / (stem + '.cpp') for stem in ('CpuFreqProbe', 'PanelProbe', 'AdspProbe', 'WpssProbe', 'BatteryProbe', 'ButtonProbe',
+           *kit_sources, *[KITS / (stem + '.cpp') for stem in ('CpuFreqProbe', 'CpuTopProbe', 'PanelProbe', 'AdspProbe', 'WpssProbe', 'BatteryProbe', 'ButtonProbe',
                                                                'TouchState', 'AsteroidsAudioProbe', 'AsteroidsTouchProbe', 'GpuPowerProbe',
                                                                'AsteroidsBacklight', 'ShengAudioService', 'ShengBattery')],
            KITS / 'LegacyDisplayStubs.c', KITS / 'GpuPowerBoard.h', tfa_gen / 'AsteroidsTfaConfig.h']
