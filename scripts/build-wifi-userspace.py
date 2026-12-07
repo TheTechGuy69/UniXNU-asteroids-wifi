@@ -57,6 +57,19 @@ job = {"Label": "org.unixnu.wifi.supplicant", "ProgramArguments": [
     "/usr/libexec/unixnu-wpa_supplicant", "-Dsheng", "-ien0", "-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf", "-q", "-s"],
     "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 3, "UserName": "root", "Umask": 0o77, "ProcessType": "Interactive"}
 (out / "daemons/org.unixnu.wifi.supplicant.plist").write_bytes(plistlib.dumps(job))
+# The one-shot icon store reset (package/IconCacheReset.c) rides on this add-on's bin/ and daemons/ (the board's only iOS 27 channel for
+# owner jobs): it clears iconservicesagent's store once per generation. Bump ICON_CACHE_GENERATION to drop the store on every phone again.
+ICON_CACHE_GENERATION = "6"
+sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+reset = out / "bin/unixnu-icon-cache-reset"
+subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64e-apple-ios27.0", "-isysroot", sdk, "-O2", "-Wall", "-Werror",
+                "-o", reset, root / "package/IconCacheReset.c"], check=True)
+subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", "4096", "--identifier", "org.unixnu.icon-cache.reset",
+                "--entitlements", entitlements, reset], check=True)
+subprocess.run(["codesign", "--verify", "--strict", reset], check=True)
+(out / "daemons/org.unixnu.icon-cache.reset.plist").write_bytes(plistlib.dumps({
+    "Label": "org.unixnu.icon-cache.reset", "ProgramArguments": ["/usr/libexec/unixnu-icon-cache-reset", ICON_CACHE_GENERATION],
+    "RunAtLoad": True, "LaunchOnlyOnce": True, "UserName": "root"}))
 files = [path for name in ("bin", "etc/wifi", "daemons") for path in sorted((out / name).rglob("*")) if path.is_file()]
 (out / "report.json").write_text(json.dumps({
     "built": True, "target": args.target, "cdhash": match[1], "hardware_verified": False,

@@ -529,6 +529,15 @@ vmm-present = 1
 # CONFIG_VNODES=1024 clips desiredvnodes; memory/64K + 1024 for the 4864 MiB window (sheng's value for the same window).
 "kern.maxvnodes" = 78848
 
+[os_overrides."ios-27.0.1-24A446".adt.product.string]
+# MobileGestalt builds ArtworkTraits from these (iPhone17,4: A18, P3 panel). Without them it answered only ArtworkDeviceScaleFactor and
+# CoreUI faulted on every catalog ("couldn't get 'kMGArtworkGraphicsFeatureSetClass' ... DeviceIdiom ... DisplayGamut").
+artwork-device-idiom = "phone"
+artwork-display-gamut = "P3"
+artwork-dynamic-displaymode = "0"
+graphics-featureset-class = "APPLE9"
+graphics-featureset-fallbacks = "APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0"
+
 [os_overrides."ios-27.0.1-24A446".adt.chosen.u32]
 # This SoC has no CTRR: kernel text stays writable by hardware.
 kernel-ctrr-to-be-enabled = 0
