@@ -437,6 +437,11 @@ extern "C" {
 // T39: the HFI level and bandwidth index last voted (BootLog's [clocks] row) and that level's MHz (the banner's GPUG row)
 uint32_t native_gpu_perf_vote[2];
 volatile uint32_t native_gpu_mhz;
+// For the GPU hang record (NativeAdrenoPublish.cpp): the governor's last sample of the GMU busy counter, [0] XO ticks and [1] the
+// mach_absolute_time it was read at; and its blocking GX votes, [0] votes, [1] the last one's us, [2] the longest's us, [3] the
+// mach_absolute_time the last one ended at (low and high words in [3], [4]).
+volatile uint64_t native_gpu_busy_sample[2];
+volatile uint32_t native_gpu_vote_us[5];
 }
 unsigned gBootPerf;   // the level gpuGx voted; the governor's default ceiling
 // Mode 11: only after mode 10 returned success.
@@ -1678,7 +1683,16 @@ bool gpuVote(unsigned level) {
     unsigned bw = 0;
     const unsigned perf = ShengGmuPerfVote(level, &bw);
     uint32_t error = 0;
-    if (gxVote(nullptr, perf, bw, &error) || error) return false;
+    const uint64_t voteStart = mach_absolute_time();
+    const bool voteFailed = gxVote(nullptr, perf, bw, &error) || error;
+    const uint64_t voteEnd = mach_absolute_time();
+    uint64_t voteNs = 0;
+    absolutetime_to_nanoseconds(voteEnd - voteStart, &voteNs);
+    const uint32_t voteUs = voteNs / 1000 > 0xffffffffull ? 0xffffffffu : uint32_t(voteNs / 1000);
+    native_gpu_vote_us[0] = native_gpu_vote_us[0] + 1; native_gpu_vote_us[1] = voteUs;
+    if (voteUs > native_gpu_vote_us[2]) native_gpu_vote_us[2] = voteUs;
+    native_gpu_vote_us[3] = uint32_t(voteEnd); native_gpu_vote_us[4] = uint32_t(voteEnd >> 32);
+    if (voteFailed) return false;
     native_gpu_perf_vote[0] = perf; native_gpu_perf_vote[1] = bw;
     native_gpu_mhz = uint32_t(gpuMHz(perf));
     return true;
@@ -1717,6 +1731,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         IOSleep(16);
         gpuTimeFences();
         const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
+        native_gpu_busy_sample[0] = busy; native_gpu_busy_sample[1] = t;
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(t - lastT, &ns);
         uint64_t busyNs = (busy - lastBusy) * 625 / 12;   // 52.083 ns per XO tick

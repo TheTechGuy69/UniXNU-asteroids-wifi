@@ -229,6 +229,7 @@ extern volatile uint32_t native_adreno_cp_aperture[4] __attribute__((weak_import
 extern volatile uint32_t native_adreno_table_pages[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recovery[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recovery_fault[5] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_hang_power[4][12] __attribute__((weak_import));
 extern unsigned NativeAdrenoGpuContextInputBits(void) __attribute__((weak_import));
 extern volatile uint32_t native_adreno_mount_fail[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_window_overflow[4][3] __attribute__((weak_import));
@@ -782,6 +783,18 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              &native_adreno_recovery_fault ? native_adreno_recovery_fault[3] : 0, &native_adreno_recovery_fault ? native_adreno_recovery_fault[2] : 0,
              &native_adreno_recovery_fault ? native_adreno_recovery_fault[4] : 0);
     at = put(out, at, cap, row, sizeof row);
+  }
+  // [gpu hang power] the GPU around each of the first four hangs (NativeAdrenoPublish.cpp native_adreno_hang_power): busy share over
+  // the last 500 ms hangcheck window (permille, GMU busy counter), the governor's level and MHz, its votes, longest vote and the time
+  // since the last one ended, then the stalled job's age, the level it was submitted at, its fence and queue.
+  if (&native_adreno_hang_power) {
+    for (unsigned i = 0; i < 4 && native_adreno_hang_power[i][0]; ++i) {
+      const volatile uint32_t *h = native_adreno_hang_power[i];
+      char row[200];
+      snprintf(row, sizeof row, "[gpu hang power] #%u busy %u/1000 of %ums | level %u %uMHz votes %u longest %uus last %ums ago | job fence %u age %ums level %u queue %x",
+               h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[10], h[8], h[9], h[11]);
+      at = put(out, at, cap, row, sizeof row);
+    }
   }
   if (&native_adreno_metal_askers) {
     char row[400];
