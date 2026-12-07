@@ -230,6 +230,7 @@ extern volatile uint32_t native_adreno_table_pages[4] __attribute__((weak_import
 extern volatile uint32_t native_adreno_recovery[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recovery_fault[5] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_hang_power[4][12] __attribute__((weak_import));
+extern volatile uint32_t *native_adreno_perf __attribute__((weak_import));   // [0..31] PASS totals, [32] long-job captures, [33..] the capture
 extern unsigned NativeAdrenoGpuContextInputBits(void) __attribute__((weak_import));
 extern volatile uint32_t native_adreno_mount_fail[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_window_overflow[4][3] __attribute__((weak_import));
@@ -794,6 +795,78 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       snprintf(row, sizeof row, "[gpu hang power] #%u busy %u/1000 of %ums | level %u %uMHz votes %u longest %uus last %ums ago | job fence %u age %ums level %u queue %x",
                h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[10], h[8], h[9], h[11]);
       at = put(out, at, cap, row, sizeof row);
+    }
+  }
+  // [gpu passes] NativeMetal's GPU time by encoder (native_adreno_perf[0..31], from NativeAdrenoUserClient.cpp), for the render server and the
+  // other clients: command buffers, render passes (with a clear: until the clears were done; by render area), compute and blit encoders,
+  // each n/ms, then mean area and the longest pass.
+  if (&native_adreno_perf && native_adreno_perf) {
+    for (unsigned r = 0; r < 2; ++r) {
+      const volatile uint32_t *p = native_adreno_perf + 16 * r;
+      if (!p[0]) continue;
+      char row[300];
+      snprintf(row, sizeof row, "[gpu passes] %s cbs %u/%ums | passes %u/%ums clear %u/%ums >=1MP %u/%ums <0.1MP %u/%ums mean %ukpx longest %uus | compute %u/%ums blit %u/%ums",
+               r ? "others" : "server", p[0], p[1] / 1000, p[2], p[3] / 1000, p[4], p[5] / 1000, p[6], p[7] / 1000, p[8], p[9] / 1000,
+               p[2] ? (uint32_t)((uint64_t)p[10] * 10 / p[2]) : 0, p[15], p[11], p[12] / 1000, p[13], p[14] / 1000);
+      at = put(out, at, cap, row, sizeof row);
+    }
+  }
+  // [gpu proc time] GPU time by process from the CP's job stamps (native_adreno_perf from [1320]: 8 rows of pid, name, then jobs, us,
+  // jobs over 8 and 16 ms, the longest; pid 0 = every process without a row).
+  if (&native_adreno_perf && native_adreno_perf) {
+    for (unsigned r = 0; r < 8; ++r) {
+      const volatile uint32_t *q = native_adreno_perf + 1320 + 22 * r;
+      if (!q[6]) continue;
+      char name[21] = {};
+      for (unsigned i = 0; i < 20; ++i) name[i] = ((const volatile char *)(q + 1))[i];
+      char row[200];
+      snprintf(row, sizeof row, "[gpu proc time] %u %.20s jobs %u gpu %ums mean %uus | >8ms %u >16ms %u longest %uus", q[0], q[0] ? name : "(others)",
+               q[6], q[7] / 1000, q[7] / q[6], q[8], q[9], q[10]);
+      at = put(out, at, cap, row, sizeof row);
+    }
+  }
+  // [gpu cs] compute kernels that dispatched 1024-thread groups, newest 8 (native_adreno_perf from [1496]: a count, then rows of pid,
+  // grid and group size as 16-bit pairs, the function name).
+  if (&native_adreno_perf && native_adreno_perf && native_adreno_perf[1496]) {
+    const uint32_t n = native_adreno_perf[1496];
+    for (uint32_t k = n > 8 ? n - 8 : 0; k < n; ++k) {
+      const volatile uint32_t *q = native_adreno_perf + 1497 + 17 * (k % 8);
+      char name[53] = {};
+      for (unsigned i = 0; i < 52; ++i) name[i] = ((const volatile char *)(q + 4))[i];
+      char row[200];
+      snprintf(row, sizeof row, "[gpu cs] #%u pid %u grid %ux%ux%u group %ux%ux%u %.52s", k + 1, q[0], q[1] & 0xffff, q[1] >> 16, q[2] & 0xffff,
+               q[2] >> 16, q[3] & 0xffff, q[3] >> 16, name);
+      at = put(out, at, cap, row, sizeof row);
+    }
+  }
+  // [gpu long sh] the long job's compute shader (native_adreno_perf from [1633]): SP_CS_BASE, SP_CS_INSTR_SIZE, words read, then the
+  // words 16 to a row (ir3-disasm them on the host).
+  if (&native_adreno_perf && native_adreno_perf && native_adreno_perf[1636]) {
+    const volatile uint32_t *sh = native_adreno_perf + 1633;
+    char row[200];
+    snprintf(row, sizeof row, "[gpu long sh] base %x%08x instr size %x | %u words", sh[1], sh[0], sh[2], sh[3]);
+    at = put(out, at, cap, row, sizeof row);
+    for (unsigned i = 0; i < sh[3] && i < 1024; i += 16) {
+      int n = snprintf(row, sizeof row, "[gpu long sh] %03x:", i);
+      for (unsigned k = i; k < i + 16 && n > 0 && (size_t)n < sizeof row; ++k) n += snprintf(row + n, sizeof row - n, " %x", sh[4 + k]);
+      at = put(out, at, cap, row, sizeof row);
+    }
+  }
+  // [gpu long ib] the command words of the newest job over 100 ms (NativeAdrenoSubmit.cpp captureLongJob, native_adreno_perf from [33]):
+  // fence, us, pid, the IB1's dwords, then its words 16 to a row (up to 1024), then those of the first IB2 it calls (up to 256).
+  if (&native_adreno_perf && native_adreno_perf && native_adreno_perf[32]) {
+    const volatile uint32_t *c = native_adreno_perf + 33;
+    char row[200];
+    snprintf(row, sizeof row, "[gpu long ib] captures %u | fence %u us %u pid %u | ib1 %u dwords, %u read | ib2 %u dwords, %u read",
+             native_adreno_perf[32], c[0], c[1], c[2], c[3], c[4], c[1029], c[1030]);
+    at = put(out, at, cap, row, sizeof row);
+    for (unsigned part = 0; part < 2; ++part) {
+      const unsigned first = part ? 1031 : 5, count = part ? c[1030] : c[4], max = part ? 256u : 1024u;
+      for (unsigned i = 0; i < count && i < max; i += 16) {
+        int n = snprintf(row, sizeof row, "[gpu long ib%u] %03x:", part + 1, i);
+        for (unsigned k = i; k < i + 16 && k < count && n > 0 && (size_t)n < sizeof row; ++k) n += snprintf(row + n, sizeof row - n, " %x", c[first + k]);
+        at = put(out, at, cap, row, sizeof row);
+      }
     }
   }
   if (&native_adreno_metal_askers) {
