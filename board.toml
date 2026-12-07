@@ -512,13 +512,11 @@ audio_target = "arm64e-apple-ios27.0"
 bluetooth_tool = "scripts/build-bluetooth-userspace.py"
 bluetooth_target = "ios27"
 
-[os_overrides."ios-27.0.1-24A446".payload.runtime.launchd_job_environment."com.apple.iconservices.iconservicesagent"]
-# The whole agent on the CPU. CoreImage looks its built-in kernels up by name (_asgDownH, its downsampler) and the plug-in's translator
-# does not expose them, so every scaled icon failed on the GPU (sheng's: CoreImage alone on the CPU). With the rest on the GPU as well,
-# RenderBox aborted in RB::Device::make_index_buffer() compositing an icon, once on every boot about 4 minutes in (2026-11-13,
-# logs/data-sysmem3: three iconservicesagent crash reports, all in render_image -> RenderFrame -> alloc_frame_id).
-FORCE_SOFTWARE_RENDERER = "1"
-CI_ENABLE_METAL_GPU = "0"
+# iconservicesagent renders on the GPU again (2026-12-07, NativeMetal). From 2026-11-13 the whole agent ran on the CPU
+# (FORCE_SOFTWARE_RENDERER=1, CI_ENABLE_METAL_GPU=0): CoreImage looks its built-in kernels up by name (_asgDownH, its downsampler) and
+# the old metal2vulkan translator did not expose them, and RenderBox aborted in RB::Device::make_index_buffer() compositing an icon
+# about 4 minutes into every boot (logs/data-sysmem3). In software the agent used more than one CPU core continuously (nm43
+# [cpu top]: 106% of one CPU over a minute, 99 s of CPU in the first three minutes).
 
 [os_overrides."ios-27.0.1-24A446".payload.adt]
 chip_id = "8140"
