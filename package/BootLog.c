@@ -833,10 +833,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
         at = put(out, at, cap, row, sizeof row);
       }
       // GMEM tiles its passes would take (GTIL): passes and their area by 1, 2-4, 5-16, 17+ tiles, plan failures, then passes
-      // with depth, loading color, storing no color, MSAA, clearing color, small (1-4 tile) passes that load, and all tiles.
+      // with depth, loading color, storing no color, rendering to UBWC color, clearing color, small (1-4 tile) passes that load, and all tiles.
       const volatile uint32_t *g = q + 38;
       if (g[0] || g[1] || g[2] || g[3] || g[8]) {
-        snprintf(row, sizeof row, "[gpu proc tiles] %u passes/MP by tiles: 1t %u/%u.%u 2-4t %u/%u.%u 5-16t %u/%u.%u 17+t %u/%u.%u failed %u | depth %u load %u small-load %u transient %u msaa %u clear %u | tiles %u",
+        snprintf(row, sizeof row, "[gpu proc tiles] %u passes/MP by tiles: 1t %u/%u.%u 2-4t %u/%u.%u 5-16t %u/%u.%u 17+t %u/%u.%u failed %u | depth %u load %u small-load %u transient %u ubwc %u clear %u | tiles %u",
                  q[0], g[0], g[4] / 1000, g[4] / 100 % 10, g[1], g[5] / 1000, g[5] / 100 % 10, g[2], g[6] / 1000, g[6] / 100 % 10, g[3],
                  g[7] / 1000, g[7] / 100 % 10, g[8], g[9], g[10], g[14], g[11], g[12], g[13], g[15]);
         at = put(out, at, cap, row, sizeof row);
