@@ -815,22 +815,40 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   // jobs over 8 and 16 ms, the longest; pid 0 = every process without a row).
   if (&native_adreno_perf && native_adreno_perf) {
     for (unsigned r = 0; r < 8; ++r) {
-      const volatile uint32_t *q = native_adreno_perf + 1320 + 22 * r;
+      const volatile uint32_t *q = native_adreno_perf + 1320 + 54 * r;
       if (!q[6]) continue;
       char name[21] = {};
       for (unsigned i = 0; i < 20; ++i) name[i] = ((const volatile char *)(q + 1))[i];
-      char row[200];
+      char row[320];
       snprintf(row, sizeof row, "[gpu proc time] %u %.20s jobs %u gpu %ums mean %uus | >8ms %u >16ms %u longest %uus", q[0], q[0] ? name : "(others)",
                q[6], q[7] / 1000, q[7] / q[6], q[8], q[9], q[10]);
       at = put(out, at, cap, row, sizeof row);
+      // NativeMetal's emitter counters for the same process (EMIT): passes and their area, color clears and area, barriers by
+      // source (pass end, after clears, NM_CMD_BARRIER, fences, buffer fills; the rest come from IB segments, copies and mipmaps),
+      // WFIs, draws, dispatches, blits, state loads, kdwords.
+      const volatile uint32_t *e = q + 22;
+      if (e[0] || e[9] || e[10]) {
+        snprintf(row, sizeof row, "[gpu proc emit] %u passes %u %uMP clears %u %uMP | barriers %u: pass end %u clear %u explicit %u fence %u fill %u | wfi %u | draws %u cs %u blits %u loads %u kdw %u",
+                 q[0], e[0], e[1] / 1000, e[2], e[3] / 1000, e[5], e[12], e[13], e[6], e[7], e[4], e[8], e[9], e[10], e[11], e[14], e[15] / 1000);
+        at = put(out, at, cap, row, sizeof row);
+      }
+      // GMEM tiles its passes would take (GTIL): passes and their area by 1, 2-4, 5-16, 17+ tiles, plan failures, then passes
+      // with depth, loading color, storing no color, MSAA, clearing color, small (1-4 tile) passes that load, and all tiles.
+      const volatile uint32_t *g = q + 38;
+      if (g[0] || g[1] || g[2] || g[3] || g[8]) {
+        snprintf(row, sizeof row, "[gpu proc tiles] %u passes/MP by tiles: 1t %u/%u.%u 2-4t %u/%u.%u 5-16t %u/%u.%u 17+t %u/%u.%u failed %u | depth %u load %u small-load %u transient %u msaa %u clear %u | tiles %u",
+                 q[0], g[0], g[4] / 1000, g[4] / 100 % 10, g[1], g[5] / 1000, g[5] / 100 % 10, g[2], g[6] / 1000, g[6] / 100 % 10, g[3],
+                 g[7] / 1000, g[7] / 100 % 10, g[8], g[9], g[10], g[14], g[11], g[12], g[13], g[15]);
+        at = put(out, at, cap, row, sizeof row);
+      }
     }
   }
-  // [gpu cs] compute kernels that dispatched 1024-thread groups, newest 8 (native_adreno_perf from [1496]: a count, then rows of pid,
+  // [gpu cs] compute kernels that dispatched 1024-thread groups, newest 8 (native_adreno_perf from [1752]: a count, then rows of pid,
   // grid and group size as 16-bit pairs, the function name).
-  if (&native_adreno_perf && native_adreno_perf && native_adreno_perf[1496]) {
-    const uint32_t n = native_adreno_perf[1496];
+  if (&native_adreno_perf && native_adreno_perf && native_adreno_perf[1752]) {
+    const uint32_t n = native_adreno_perf[1752];
     for (uint32_t k = n > 8 ? n - 8 : 0; k < n; ++k) {
-      const volatile uint32_t *q = native_adreno_perf + 1497 + 17 * (k % 8);
+      const volatile uint32_t *q = native_adreno_perf + 1753 + 17 * (k % 8);
       char name[53] = {};
       for (unsigned i = 0; i < 52; ++i) name[i] = ((const volatile char *)(q + 4))[i];
       char row[200];
@@ -839,10 +857,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       at = put(out, at, cap, row, sizeof row);
     }
   }
-  // [gpu long sh] the long job's compute shader (native_adreno_perf from [1633]): SP_CS_BASE, SP_CS_INSTR_SIZE, words read, then the
+  // [gpu long sh] the long job's compute shader (native_adreno_perf from [1889]): SP_CS_BASE, SP_CS_INSTR_SIZE, words read, then the
   // words 16 to a row (ir3-disasm them on the host).
-  if (&native_adreno_perf && native_adreno_perf && native_adreno_perf[1636]) {
-    const volatile uint32_t *sh = native_adreno_perf + 1633;
+  if (&native_adreno_perf && native_adreno_perf && native_adreno_perf[1892]) {
+    const volatile uint32_t *sh = native_adreno_perf + 1889;
     char row[200];
     snprintf(row, sizeof row, "[gpu long sh] base %x%08x instr size %x | %u words", sh[1], sh[0], sh[2], sh[3]);
     at = put(out, at, cap, row, sizeof row);
