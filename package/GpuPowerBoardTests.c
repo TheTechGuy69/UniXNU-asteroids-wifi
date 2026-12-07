@@ -457,8 +457,8 @@ int main(void) {
     {   // Mode 13: a8xx hw_init's writes, in order, through the cached aperture.
         const struct gpb_gx_io hio = {hw_gpu, hw_rd, hw_wr, gx_vote, gx_delay};
         struct gpb_hw h;
-        // The UBWC words from milos_data by a8xx_set_ubwc_config's formulas: hbb 15 - 13, swizzle LVL2 only.
-        const uint32_t hbb = 15 - 13, lo = hbb & 3, hi = hbb >> 2, l2 = 0, l3 = 1, mode = 2;
+        // The UBWC words from milos_data by a8xx_set_ubwc_config's formulas: hbb 14 - 13 (LPDDR4X), swizzle LVL2 only.
+        const uint32_t hbb = GPB_UBWC_HBB - 13, lo = hbb & 3, hi = hbb >> 2, l2 = 0, l3 = 1, mode = 2;
         CHECK(GPB_UBWC_GRAS == (hbb << 5 | l3 << 4 | l2 << 3) &&
               GPB_UBWC_RB_CCU == (l3 << 5 | l2 << 4 | hi << 3 | lo << 1) &&
               GPB_UBWC_RB_CMP == (mode << 15 | 1u << 4 | 1u << 3 | 1u << 2 | 1u << 1) &&
@@ -480,12 +480,12 @@ int main(void) {
               hw_gpu[A810_UCHE_CCHE_WRITE_THRU_BASE + 1] == 0x1ffff && hw_gpu[A810_SP_HLSQ_GC_GMEM_RANGE_MIN] == 0x4000000 &&
               hw_gpu[A810_UCHE_CCHE_GC_GMEM_RANGE_MIN + 1] == 0);
         // UBWC: GRAS on BV then BR, RB words on BR, SP and TPL1 with the aperture cleared.
-        CHECK(hw_count(GPB_WIN_GPU, A810_GRAS_NC_MODE_CNTL, 0x50, A810_PIPE_BV) == 1 &&
-              hw_count(GPB_WIN_GPU, A810_GRAS_NC_MODE_CNTL, 0x50, A810_PIPE_BR) == 1 &&
-              hw_count(GPB_WIN_GPU, A810_RB_CCU_NC_MODE_CNTL, 0x24, A810_PIPE_BR) == 1 &&
+        CHECK(hw_count(GPB_WIN_GPU, A810_GRAS_NC_MODE_CNTL, GPB_UBWC_GRAS, A810_PIPE_BV) == 1 &&
+              hw_count(GPB_WIN_GPU, A810_GRAS_NC_MODE_CNTL, GPB_UBWC_GRAS, A810_PIPE_BR) == 1 &&
+              hw_count(GPB_WIN_GPU, A810_RB_CCU_NC_MODE_CNTL, GPB_UBWC_RB_CCU, A810_PIPE_BR) == 1 &&
               hw_count(GPB_WIN_GPU, A810_RB_CMP_NC_MODE_CNTL, 0x1001e, A810_PIPE_BR) == 1 &&
-              hw_count(GPB_WIN_GPU, A810_SP_NC_MODE_CNTL, 0x2024, A810_PIPE_NONE) == 1 &&
-              hw_count(GPB_WIN_GPU, A810_TPL1_NC_MODE_CNTL, 0x84, A810_PIPE_NONE) == 1);
+              hw_count(GPB_WIN_GPU, A810_SP_NC_MODE_CNTL, GPB_UBWC_SP, A810_PIPE_NONE) == 1 &&
+              hw_count(GPB_WIN_GPU, A810_TPL1_NC_MODE_CNTL, GPB_UBWC_TPL1, A810_PIPE_NONE) == 1);
         // Non-context registers: PC_CHICKEN_BITS_1 differs per pipe; LPAC is skipped; GMEM_PROTECT on BR only.
         CHECK(hw_count(GPB_WIN_GPU, A810_PC_CHICKEN_BITS_1, 0x3, A810_PIPE_BR) == 1 &&
               hw_count(GPB_WIN_GPU, A810_PC_CHICKEN_BITS_1, 0x23, A810_PIPE_BV) == 1 &&

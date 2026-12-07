@@ -732,9 +732,10 @@ static inline void gpb_gpu_survey(const struct gpb_gx_io *io, struct gpb_survey 
 //   2 PERFCTR_GPU_BUSY_MASKED ~0; UCHE_CCHE and SP_HLSQ GMEM range min 64 MiB; the four UCHE trap/write-through bases
 //     0x1fffffffff000 (a6xx_gpu_init's uche_trap_base); PERFCTR_CNTL and SLICE_PERFCTR_CNTL 1; GMU XOCLK_1 countable 4;
 //     CP_PERFCTR_CP_SEL(0) 1
-//   3 a8xx_set_ubwc_config for milos_data (ubwc_config.c): UBWC 4.0, highest bank bit 15, and flags written as
+//   3 a8xx_set_ubwc_config for milos_data (ubwc_config.c): UBWC 4.0, highest bank bit 14 (milos_data gives 15, "14 for
+//     LP_DDR4"; this phone has LPDDR4X, see NativeAdrenoProfile.cpp), and flags written as
 //     UBWC_SWIZZLE_ENABLE_LVL2|LVL3 (bits 1|2), which qcom_ubwc_swizzle reads as DISABLE_SWIZZLE_LVL3 (bit 1): level 2
-//     swizzling on, level 3 off. So hbb 2 (lo 2, hi 0), mode tag 2, rgba8888_lossless, fp16compoptdis,
+//     swizzling on, level 3 off. So hbb 1 (lo 1, hi 0), mode tag 2, rgba8888_lossless, fp16compoptdis,
 //     rgb565_predicator and amsbc on, ubwc_mode and min_acc_len_64b off, uavflagprd_inv 2
 //   4 the 20 bicubic weights; UCHE_CLIENT_PF BIT(7)|1; a8xx_nonctxt_config (a810_nonctxt_regs per pipe NONE..DDE_BV,
 //     LPAC skipped, RB_GC_GMEM_PROTECT included as Linux writes it here)
@@ -748,11 +749,11 @@ static inline void gpb_gpu_survey(const struct gpb_gx_io *io, struct gpb_survey 
 // registers (gpb_hw_check) and the status words.
 #define GPB_GMEM_RANGE_MIN 0x4000000ull         // SZ_64M
 #define GPB_UCHE_TRAP_BASE 0x1fffffffff000ull
-#define GPB_UBWC_GRAS 0x50u                     // hbb 2 << 5 | level3 off << 4
-#define GPB_UBWC_RB_CCU 0x24u                   // level3 off << 5 | hbb_lo 2 << 1
+#define GPB_UBWC_GRAS 0x30u                     // hbb 1 << 5 | level3 off << 4
+#define GPB_UBWC_RB_CCU 0x22u                   // level3 off << 5 | hbb_lo 1 << 1
 #define GPB_UBWC_RB_CMP 0x1001eu                // mode 2 << 15 | rgba8888 << 4 | fp16 << 3 | rgb565 << 2 | amsbc << 1
-#define GPB_UBWC_SP 0x2024u                     // level3 off << 13 | uavflagprd_inv 2 << 4 | hbb_lo 2 << 1
-#define GPB_UBWC_TPL1 0x84u                     // level3 off << 7 | hbb_lo 2 << 1
+#define GPB_UBWC_SP 0x2022u                     // level3 off << 13 | uavflagprd_inv 2 << 4 | hbb_lo 1 << 1
+#define GPB_UBWC_TPL1 0x82u                     // level3 off << 7 | hbb_lo 1 << 1
 #define GPB_HW_CHECKS 8u
 struct gpb_hw {
     unsigned step;          // last step started, 1-8; 9 when all finished
@@ -1028,13 +1029,13 @@ static inline void gpb_bar_fill(const struct gpb_bar *b, uint32_t header, uint64
 // pageable memory, wired by the driver (sheng's Adreno740 882f4bf), and that RAM is part of XNU's window (board.toml owned_memory_size).
 // The client-visible facts for the A810, each from a pinned source: chip id, GMEM 576 KiB from NativeAdrenoProfile's
 // a810 entry (mainline a6xx_catalog.c); GMEM window and trap base from mode 13's writes; UBWC from milos_data (UBWC 4.0,
-// highest bank bit 15, level 2 swizzling only). The VA window is uke's: clear of the kernel buffers, the bar's maps and
+// level 2 swizzling only) with highest bank bit 14 for this phone's LPDDR4X. The VA window is uke's: clear of the kernel buffers, the bar's maps and
 // the GMEM window, up to the 2 GiB aperture. macrotile_mode is not checked yet (0); only Turnip reads it.
 #define GPB_A810_CHIP_ID 0x44010000u
 #define GPB_A810_GMEM_BYTES 0x90000u
 #define GPB_CLIENT_VA_START 0x20000000ULL
 #define GPB_CLIENT_VA_BYTES 0x60000000ULL
-#define GPB_UBWC_HBB 15u
+#define GPB_UBWC_HBB 14u
 #define GPB_UBWC_SWIZZLE 2u               // bit1: level 2 on; levels 1 and 3 off
 #define GPB_UBWC_VERSION 4u
 /* The open type NativeAdreno serves (NativeAdrenoPluginOpenType, 'AG'): any other type is refused as a foreign IOGPU open with
