@@ -1,0 +1,153 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8590,11 +8590,84 @@
+ 	}
+ 	if (buffer) {
+ 		kfree_data(buffer, 4096);
++	}
++	vnode_put(vp);
++	return error;
++}
++/* asteroids: keeping LaunchServices' database across boots. lsd does "first boot work" once per boot (marked by the named semaphore
++ * com.apple.lsd.firstboot, which it creates afterwards); part of it removes every container whose node is not the root, system data,
++ * preboot or user data volume root. /Applications (the owner-staged-apps union mount) and the OS cryptex path are such containers
++ * here, so a database kept from the previous boot lost every staged app (nm74: Home Screen and widgets empty). A database is kept only
++ * when ls-store-ok says the previous drop was followed by a full rebuild, and then the semaphore is created before launchd starts so
++ * lsd skips that work, as it does when it is relaunched within a boot. After a drop, a thread writes ls-store-ok once lsd has saved
++ * the rebuilt database (present, at least 4 MB, unchanged for 20 s). */
++#define NATIVE_LS_STORE_OK "/private/var/ngpu/ls-store-ok"
++volatile int native_ls_store_watch_status = -1;
++static int
++native_ls_store_size(const char *path, vfs_context_t ctx, uint64_t *size)
++{
++	vnode_t vp = NULLVP;
++	int error = vnode_lookup(path, 0, &vp, ctx);
++	if (error) {
++		return error;
+ 	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	error = vnode_getattr(vp, &va, ctx);
++	*size = error ? 0 : va.va_data_size;
+ 	vnode_put(vp);
+ 	return error;
+ }
+ static void
++native_ls_store_watch(void *arg, __unused wait_result_t wr)
++{
++	char *path = arg;
++	vfs_context_t ctx = vfs_context_kernel();
++	uint64_t last = 0;
++	unsigned stable = 0;
++	static int chan;
++	native_ls_store_watch_status = 0;
++	for (unsigned second = 0; second < 1800; ++second) {
++		(void)tsleep(&chan, PZERO, "lsstore", hz);
++		uint64_t size = 0;
++		if (native_ls_store_size(path, ctx, &size) || size < (4u << 20)) {
++			last = 0;
++			stable = 0;
++			continue;
++		}
++		stable = size == last ? stable + 1 : 0;
++		last = size;
++		if (stable >= 20) {
++			int error = native_gpu_addon_write(NATIVE_LS_STORE_OK, (const uint8_t *)"1\n", 2, 0644, ctx);
++			native_ls_store_watch_status = error > 0 ? -error : (int)second;
++			break;
++		}
++	}
++	if (native_ls_store_watch_status == 0) {
++		native_ls_store_watch_status = -ETIMEDOUT;
++	}
++	kfree_data(path, 256);
++}
++static int
++native_ls_store_skip_first_boot(user_addr_t scratch)
++{
++	/* Created by pid 1 before launchd: no team ID, like lsd, so lsd's sem_open finds it. */
++	static const char name[] = "com.apple.lsd.firstboot";
++	if (copyout(name, scratch, sizeof(name))) {
++		return EFAULT;
++	}
++	struct sem_open_args request = {.name = scratch, .oflag = O_CREAT, .mode = 0666, .value = 0};
++	user_addr_t sem = 0;
++	int error = sem_open(current_proc(), &request, &sem);
++	if (!error) {
++		struct sem_close_args closing = {.sem = sem};
++		int32_t ignored = 0;
++		(void)sem_close(current_proc(), &closing, &ignored);
++	}
++	return error;
++}
++static void
+ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ {
+ 	/* LaunchServices keeps its database in the Library/Caches of lsd's data container, whose name is a UUID made when the Data store
+@@ -8608,7 +8681,10 @@
+ 	 * without a clean shutdown kept a database made since the drop but without the apps (untagged-84edf75a1 showed them,
+ 	 * untagged-d02fe1633 resumed that store with ls-store=-2 and showed Settings alone). Dropping it each boot registers them
+ 	 * again every time; no user data lives there.
+-	 * Status: removed * 1000 + data containers looked at. */
++	 *
++	 * asteroids: unless ls-store-ok shows the database was rebuilt since the last drop (see native_ls_store_skip_first_boot); then it
++	 * is kept and lsd skips its first boot work. Boot-arg ls-store-drop=1 drops it every boot as before.
++	 * Status: removed * 1000 + data containers looked at; kept: -(100 + semaphore error). */
+ 	static const char *const parents[] = {"/private/var/mobile/Containers/Data/InternalDaemon", "/private/var/containers/Data/InternalDaemon",
+ 		                              "/private/var/containers/Data/System"};
+ 	static const char prefix[] = "com.apple.LaunchServices-";
+@@ -8617,10 +8693,26 @@
+ 	char (*files)[64] = kalloc_data(8 * 64, Z_WAITOK);
+ 	char *path = kalloc_data(256, Z_WAITOK);
+ 	int removed = 0, looked = 0;
++	char *watched = NULL;
+ 	if (!containers || !files || !path) {
+ 		native_ls_store_status = -ENOMEM;
+ 		goto done;
+ 	}
++	uint32_t always = 0;
++	(void)PE_parse_boot_argn("ls-store-drop", &always, sizeof(always));
++	{
++		vnode_t ok = NULLVP;
++		if (always != 1 && !vnode_lookup(NATIVE_LS_STORE_OK, 0, &ok, ctx)) {
++			vnode_put(ok);
++			native_ls_store_status = -(100 + native_ls_store_skip_first_boot(scratch + 0xc00));
++			goto done;
++		}
++		struct unlink_args request = {.path = scratch + 0xc00};
++		int32_t result = 0;
++		if (!copyout(NATIVE_LS_STORE_OK, request.path, sizeof(NATIVE_LS_STORE_OK))) {
++			(void)unlink(p, &request, &result);
++		}
++	}
+ 	for (size_t k = 0; k < sizeof(parents) / sizeof(parents[0]); ++k) {
+ 		unsigned count = 0;
+ 		if (native_ls_store_names(parents[k], "", containers, 128, &count)) {
+@@ -8639,12 +8731,25 @@
+ 				int32_t result = 0;
+ 				if (!copyout(path, request.path, strlen(path) + 1) && !unlink(p, &request, &result)) {
+ 					removed++;
++					if (!watched && strlen(files[j]) > 11 && !strcmp(files[j] + strlen(files[j]) - 11, "-v2.csstore") && (watched = kalloc_data(256, Z_WAITOK))) {
++						strlcpy(watched, path, 256);
++					}
+ 				}
+ 			}
+ 		}
+ 	}
+ 	native_ls_store_status = removed * 1000 + looked;
++	if (watched) {
++		thread_t thread;
++		if (kernel_thread_start(native_ls_store_watch, watched, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++			watched = NULL;
++		}
++	}
+ done:
++	if (watched) {
++		kfree_data(watched, 256);
++	}
+ 	if (containers) {
+ 		kfree_data(containers, 128 * 64);
+ 	}
