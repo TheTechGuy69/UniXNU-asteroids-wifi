@@ -1702,6 +1702,66 @@ unsigned gpuLevelFor(uint64_t mhz, unsigned ceiling) {
     while (l < ceiling && gpuMHz(l) < mhz) ++l;
     return l;
 }
+// asteroids T45: GPU thermal ceiling (`gpu-dcvs-thermal=1`). The governor reads the SM7635's two TSENS v2 controllers (stock DT
+// tsens0@c228000 / tsens1@c229000, SROT at c222000 / c223000; read-only, no interrupt) every 16th window (~256 ms) and lowers its
+// ceiling while the GPU is hot: tsens1 sensors 4 and 5 (gpuss-0/1, the stock DT's passive trip 95 C, hot 115). At `gpu-thermal-c`
+// (default 85) the ceiling goes one level down, at +5 two, at +10 three, never below `gpu-thermal-min` (default 4); a tier is left
+// only 3 degrees under its trip. Status word: bits 11:0 signed tenths of a degree, bit 21 valid (UniXNU-sheng ThermalProbe.h).
+// State is on the heap (__DATA is full). native_gpu_thermal: [0] stage (1 mapped, 2 sampling, 0x10 + n window n did not map),
+// [1] samples, [2] GPU now, [3] GPU peak, [4] CPU now (hottest cpu sensor), [5] CPU peak, [6] DDR now, [7] AOSS now (millidegrees),
+// [8] cap level now (0 none), [9] 16 ms windows whose level the cap lowered, [10] tier changes, [11] highest tier, [12..13] SROT
+// control words, [14..15] SROT versions, [16..31] tsens0 sensors, [32..47] tsens1 sensors (millidegrees, INT32_MIN without a reading).
+extern "C" volatile int32_t *native_gpu_thermal;
+volatile int32_t *native_gpu_thermal;
+namespace {
+constexpr uint64_t kTsensTm[2] = {0x0c228000, 0x0c229000}, kTsensSrot[2] = {0x0c222000, 0x0c223000};
+constexpr unsigned kTsensCount[2] = {15, 14};
+constexpr int32_t kNoTemp = INT32_MIN;
+struct TsensWindows {volatile uint32_t *tm[2]; uint32_t ctrl[2];};
+volatile uint32_t *tsensMap(uint64_t base) {
+    IODeviceMemory *memory = IODeviceMemory::withRange(base, 0x1000);
+    IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;   // kept for the boot's lifetime
+    if (memory) memory->release();
+    return map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
+}
+bool tsensInit(TsensWindows &w, volatile int32_t *s) {
+    for (unsigned c = 0; c < 2; ++c) {
+        w.tm[c] = tsensMap(kTsensTm[c]);
+        if (!w.tm[c]) {s[0] = 0x10 + c; return false;}
+        volatile uint32_t *srot = tsensMap(kTsensSrot[c]);
+        if (!srot) {s[0] = 0x12 + c; return false;}
+        w.ctrl[c] = srot[1]; s[12 + c] = int32_t(w.ctrl[c]); s[14 + c] = int32_t(srot[0]);
+    }
+    for (unsigned i = 2; i < 8; ++i) s[i] = kNoTemp;
+    s[0] = 1;
+    return true;
+}
+int32_t tsensRead(const TsensWindows &w, unsigned c, unsigned n) {
+    if (!(w.ctrl[c] & 1) || !(w.ctrl[c] >> (3 + n) & 1)) return kNoTemp;
+    uint32_t st[3];
+    unsigned reads = 0;
+    do st[reads] = w.tm[c][(0xa0 + 4 * n) / 4]; while (!(st[reads++] & (1u << 21)) && reads < 3);
+    auto mc = [](uint32_t v) {const int32_t f = int32_t(v & 0xfff); return (f & 0x800 ? f - 0x1000 : f) * 100;};
+    for (unsigned i = 0; i < reads; ++i) if (st[i] & (1u << 21)) return mc(st[i]);
+    for (unsigned i = 1; i < reads; ++i) if ((st[i] & 0xfff) == (st[i - 1] & 0xfff)) return mc(st[i]);
+    return kNoTemp;
+}
+int32_t hotter(int32_t a, int32_t b) {return a == kNoTemp ? b : b == kNoTemp ? a : a > b ? a : b;}
+// One sample of both controllers; returns the GPU temperature (kNoTemp without a reading).
+int32_t tsensSample(const TsensWindows &w, volatile int32_t *s) {
+    int32_t gpu = kNoTemp, cpu = kNoTemp;
+    for (unsigned c = 0; c < 2; ++c)
+        for (unsigned n = 0; n < kTsensCount[c]; ++n) {
+            const int32_t t = tsensRead(w, c, n);
+            s[16 + 16 * c + n] = t;
+            if (c == 0 && n >= 1) cpu = hotter(cpu, t);          // cpuss-0/1 and the cpu-0/1 core sensors
+            if (c == 1 && (n == 4 || n == 5)) gpu = hotter(gpu, t);
+        }
+    s[1] = s[1] + 1; s[0] = 2;
+    s[2] = gpu; s[3] = hotter(s[3], gpu); s[4] = cpu; s[5] = hotter(s[5], cpu); s[6] = s[16 + 16 + 8]; s[7] = s[16 + 16];
+    return gpu;
+}
+}  // namespace
 extern "C" volatile uint32_t native_adreno_submit_ibs[4] __attribute__((weak_import));   // [0] submissions (NativeAdrenoSubmit.cpp)
 void gpuDcvsThread(void *, wait_result_t) {
     if (gStartup.gpu_count < 2 || gStartup.gpu_count > 16) return;
@@ -1727,8 +1787,38 @@ void gpuDcvsThread(void *, wait_result_t) {
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
     bool idle = false;
+    // T45: thermal ceiling (see native_gpu_thermal above)
+    TsensWindows tsens = {};
+    volatile int32_t *therm = nullptr;
+    const int32_t trip = int32_t(bootArg("gpu-thermal-c", 85)) * 1000;
+    unsigned thermMin = bootArg("gpu-thermal-min", 4), tier = 0, tick = 0, lim = ceiling;
+    if (thermMin < 1) thermMin = 1;
+    if (bootArg("gpu-dcvs-thermal", 0)) {
+        therm = static_cast<volatile int32_t *>(IOMalloc(48 * sizeof(int32_t)));
+        if (therm) {
+            for (unsigned i = 0; i < 48; ++i) therm[i] = i >= 16 ? kNoTemp : 0;
+            if (tsensInit(tsens, therm)) native_gpu_thermal = therm;
+            else {IOLog("ASTEROIDS GPU: thermal windows did not map (%d)\n", therm[0]); native_gpu_thermal = therm; therm = nullptr;}
+        }
+    }
     for (;;) {
         IOSleep(16);
+        if (therm && (tick++ & 15) == 0) {
+            const int32_t temp = tsensSample(tsens, therm);
+            unsigned next = tier;
+            if (temp != kNoTemp) {
+                const unsigned hot = temp >= trip + 10000 ? 3 : temp >= trip + 5000 ? 2 : temp >= trip ? 1 : 0;
+                if (hot > next) next = hot;
+                while (next > 0 && temp < trip + int32_t(next - 1) * 5000 - 3000) --next;   // 3 degrees under the tier's trip
+            }
+            if (next != tier) {
+                tier = next; therm[10] = therm[10] + 1;
+                if (int32_t(tier) > therm[11]) therm[11] = int32_t(tier);
+            }
+            lim = ceiling > tier ? ceiling - tier : 1;
+            if (tier && lim < thermMin) lim = thermMin < ceiling ? thermMin : ceiling;
+            therm[8] = tier ? int32_t(lim) : 0;
+        }
         gpuTimeFences();
         const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
         native_gpu_busy_sample[0] = busy; native_gpu_busy_sample[1] = t;
@@ -1749,16 +1839,16 @@ void gpuDcvsThread(void *, wait_result_t) {
             const uint64_t pct = busyNs * 100 / ns;
             const unsigned b = pct < 25 ? 1 : pct < 50 ? 2 : pct < 85 ? 3 : 4;
             native_gpu_windows[b] = native_gpu_windows[b] + 1;
-            if (b == 4 && cur == ceiling) native_gpu_windows[5] = native_gpu_windows[5] + 1;
+            if (b == 4 && cur == lim) native_gpu_windows[5] = native_gpu_windows[5] + 1;
         }
         const uint64_t need = busyNs * gpuMHz(cur) * 2 / ns;
         runNs = busyNs * 100 >= ns * 95 ? runNs + ns : 0;
         if (runNs / 1000000 > native_gpu_windows[6]) native_gpu_windows[6] = (uint32_t)(runNs / 1000000);
         unsigned want = cur;
         if (busyNs * 100 > ns * 85 || runNs >= 50000000ull) {
-            want = ceiling;
-        } else if (gpuLevelFor(need * 11 / 10, ceiling) > cur) {
-            want = gpuLevelFor(need * 11 / 10, ceiling);
+            want = lim;
+        } else if (gpuLevelFor(need * 11 / 10, lim) > cur) {
+            want = gpuLevelFor(need * 11 / 10, lim);
         } else if (active) {
             if (cur > floor && need * 10 <= gpuMHz(cur - 1) * 8) {
                 if (++down >= 4 + hold) want = cur - 1;
@@ -1780,15 +1870,15 @@ void gpuDcvsThread(void *, wait_result_t) {
             if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
             touchEnd = t + boostAbs;
         }
-        if (t < touchEnd) want = ceiling;
+        if (t < touchEnd) want = lim;
         else if (t < wakeEnd) {
-            const unsigned wake = gpuLevelFor(gpuMHz(cur) * 2 > 578 ? gpuMHz(cur) * 2 : 578, ceiling);
+            const unsigned wake = gpuLevelFor(gpuMHz(cur) * 2 > 578 ? gpuMHz(cur) * 2 : 578, lim);
             if (want < wake) want = wake;
         }
         // The floor holds while there is work or the wake boost runs; only an idle GPU goes below it.
         const unsigned low = active || t < wakeEnd || t < touchEnd ? floor : idleLevel;
         if (want < low) want = low;
-        if (want > ceiling) want = ceiling;
+        if (want > lim) {if (therm) therm[9] = therm[9] + 1; want = lim;}   // the thermal cap wins over the floor
         if (want != cur) {
             if (gpuVote(want)) {hold = want > cur; cur = want; native_gpu_dcvs[1] = cur; native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;}
             else native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
