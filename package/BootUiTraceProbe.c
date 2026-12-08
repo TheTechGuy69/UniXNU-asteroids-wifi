@@ -433,3 +433,67 @@ unsigned boot_ui_trace_main_stack(const char *name,uint64_t *out,unsigned limit,
  __atomic_store_n(&trace_lock,0,__ATOMIC_RELEASE);
  return n;
 }
+// asteroids T46: which kernel threads use the CPU (kernel_task sits at 15-27 % of a core on an idle home screen, nm68b). Every 60 s the
+// kernel task's threads are sampled (recount CPU time, context switches) and compared with the previous sample by thread id; the rows
+// are the busiest threads of that window: "name tid ms cs". The first row: the window, the sum over non-idle threads and over the idle
+// threads (interrupt time taken while a core idles may be charged to its idle thread). Heap only (__DATA is full); rows are cached.
+enum {KT_MAX = 768, KT_ROWS = 12};
+struct kt_sample {uint64_t tid, cpu, cs; char name[24]; unsigned idle;};
+static struct kt_sample *kt_prev, *kt_cur;
+static unsigned kt_prev_n;
+static uint64_t kt_prev_at;
+static char (*kt_rows)[120];
+static unsigned kt_rows_n;
+unsigned boot_kthread_cpu_rows(char rows[][120],unsigned max) {
+ if(!kt_prev) {
+  kt_prev=kalloc_data(sizeof(struct kt_sample)*KT_MAX,Z_WAITOK|Z_ZERO);kt_cur=kalloc_data(sizeof(struct kt_sample)*KT_MAX,Z_WAITOK|Z_ZERO);
+  kt_rows=kalloc_data(120*(KT_ROWS+1),Z_WAITOK|Z_ZERO);
+  if(!kt_prev||!kt_cur||!kt_rows)return 0;
+ }
+ const uint64_t now=mach_absolute_time();uint64_t window=0;
+ absolutetime_to_nanoseconds(now-kt_prev_at,&window);
+ if(!kt_prev_at || window>=60000000000ull) {
+  if(!task_lock_try(kernel_task))goto out;
+  unsigned n=0;thread_t thread;
+  queue_iterate(&kernel_task->threads,thread,thread_t,task_threads) {
+   if(n>=KT_MAX)break;
+   struct kt_sample *s=&kt_cur[n++];
+   s->tid=thread->thread_id;s->cpu=recount_thread_time_mach(thread);s->cs=thread->c_switch;
+   s->idle=(thread->state&TH_IDLE)!=0;s->name[0]=0;
+   char tn[64];tn[0]=0;thread_get_thread_name(thread,tn);strlcpy(s->name,tn[0]?tn:"-",sizeof s->name);
+  }
+  task_unlock(kernel_task);
+  if(kt_prev_at) {
+   // deltas against the previous sample (a thread that is new counts from its start), the busiest KT_ROWS kept in order
+   uint64_t top_d[KT_ROWS]={0},top_cs[KT_ROWS]={0};unsigned top_i[KT_ROWS]={0},k=0;uint64_t sum=0,idle=0;
+   for(unsigned i=0;i<n;++i) {
+    uint64_t pc=0,pcs=0;
+    for(unsigned j=0;j<kt_prev_n;++j)if(kt_prev[j].tid==kt_cur[i].tid){pc=kt_prev[j].cpu;pcs=kt_prev[j].cs;break;}
+    const uint64_t d=kt_cur[i].cpu>pc?kt_cur[i].cpu-pc:0,dcs=kt_cur[i].cs>pcs?kt_cur[i].cs-pcs:0;
+    if(kt_cur[i].idle){idle+=d;continue;}
+    sum+=d;
+    unsigned at=k<KT_ROWS?k:KT_ROWS;
+    while(at>0 && top_d[at-1]<d)--at;
+    if(at>=KT_ROWS)continue;
+    for(unsigned j=(k<KT_ROWS?k:KT_ROWS-1);j>at;--j){top_d[j]=top_d[j-1];top_cs[j]=top_cs[j-1];top_i[j]=top_i[j-1];}
+    top_d[at]=d;top_cs[at]=dcs;top_i[at]=i;if(k<KT_ROWS)++k;
+   }
+   uint64_t sumNs=0,idleNs=0;absolutetime_to_nanoseconds(sum,&sumNs);absolutetime_to_nanoseconds(idle,&idleNs);
+   snprintf(kt_rows[0],120,"[kthread cpu] %llus window: threads %llums (%llu.%llu%% of a core) idle threads %llums, %u threads",
+    (unsigned long long)(window/1000000000ull),(unsigned long long)(sumNs/1000000),(unsigned long long)(sumNs*100/window),
+    (unsigned long long)(sumNs*1000/window%10),(unsigned long long)(idleNs/1000000),n);
+   unsigned r=1;
+   for(unsigned j=0;j<k && top_d[j];++j) {
+    uint64_t ns=0;absolutetime_to_nanoseconds(top_d[j],&ns);
+    snprintf(kt_rows[r++],120," %.23s tid %llx %llums cs %llu",kt_cur[top_i[j]].name,(unsigned long long)kt_cur[top_i[j]].tid,
+     (unsigned long long)(ns/1000000),(unsigned long long)top_cs[j]);
+   }
+   kt_rows_n=r;
+  }
+  struct kt_sample *t=kt_prev;kt_prev=kt_cur;kt_cur=t;kt_prev_n=n;kt_prev_at=now;
+ }
+out:;
+ unsigned n=kt_rows_n<max?kt_rows_n:max;
+ for(unsigned i=0;i<n;++i)memcpy(rows[i],kt_rows[i],120);
+ return n;
+}

@@ -73,6 +73,9 @@ extern char native_staged_apps_path[96] __attribute__((weak_import));
 extern const char *boot_progress_tag(void) __attribute__((weak_import));
 extern unsigned boot_ui_trace_role_rows(unsigned, char [][120], unsigned, unsigned) __attribute__((weak_import));
 extern unsigned boot_kthread_blocked_rows(char [][120], unsigned) __attribute__((weak_import));
+extern unsigned boot_kthread_cpu_rows(char [][120], unsigned) __attribute__((weak_import));
+extern void boot_lsstore_watch(void) __attribute__((weak_import));
+extern unsigned boot_lsstore_row(char *, unsigned) __attribute__((weak_import));
 extern volatile uint32_t native_late_probe_step __attribute__((weak_import));
 extern volatile uint32_t native_keyevents_stage __attribute__((weak_import));
 extern volatile int native_keyevents_status __attribute__((weak_import));
@@ -250,6 +253,10 @@ extern char native_cpufreq_row[120] __attribute__((weak_import));
 extern uint32_t native_gpu_perf_vote[2] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_windows[8] __attribute__((weak_import));
+extern volatile int32_t *native_gpu_thermal __attribute__((weak_import));   // GpuPowerProbe.cpp T45, heap
+// UniXNU ArmCpu: interrupts taken (counts always kept; [irq] rows)
+extern uint64_t armcpu_spi_count(uint32_t intid) __attribute__((weak_import));
+extern volatile uint32_t armcpu_core_timer[8] __attribute__((weak_import)), armcpu_core_sgi[8] __attribute__((weak_import));
 extern volatile uint32_t native_cpufreq_gov[9] __attribute__((weak_import));
 extern volatile uint32_t native_cpufreq_boosts __attribute__((weak_import));
 extern volatile uint32_t native_cpufreq_frame[2] __attribute__((weak_import));
@@ -864,6 +871,21 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       at = put(out, at, cap, row, sizeof row);
     }
   }
+  // [gpu view peaks] the most BO view memory (CPU mappings of GPU buffers, billed to the footprint) each process name held at once:
+  // native_adreno_perf from [2917], 16 rows of name, peak KiB, views then, largest single view KiB.
+  if (&native_adreno_perf && native_adreno_perf && native_adreno_perf[2917]) {
+    char row[320];
+    int n = snprintf(row, sizeof row, "[gpu view peaks] name peakKiB/views/largestKiB:");
+    for (unsigned r = 0; r < 16; ++r) {
+      const volatile uint32_t *q = native_adreno_perf + 2917 + 8 * r;
+      if (!q[0]) continue;
+      char name[21] = {};
+      for (unsigned i = 0; i < 20; ++i) name[i] = ((const volatile char *)q)[i];
+      if (n > 230) {at = put(out, at, cap, row, sizeof row); n = snprintf(row, sizeof row, "[gpu view peaks] +");}
+      n += snprintf(row + n, sizeof row - (size_t)n, " %.16s %u/%u/%u", name, q[5], q[6], q[7]);
+    }
+    at = put(out, at, cap, row, sizeof row);
+  }
   // [gpu long sh] the long job's compute shader (native_adreno_perf from [1889]): SP_CS_BASE, SP_CS_INSTR_SIZE, words read, then the
   // words 16 to a row (ir3-disasm them on the host).
   if (&native_adreno_perf && native_adreno_perf && native_adreno_perf[1892]) {
@@ -967,6 +989,43 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
         at = put(out, at, cap, row, sizeof row);
       }
     }
+    // [irq] interrupts since boot, to find storms and polling: the 16 busiest SPIs (GIC INTID = DT SPI + 32) and per core the
+    // architectural timer and IPIs (SGI 0) taken. Rates: difference two rows against their uptime.
+    if (&armcpu_spi_count) {
+      uint32_t ids[16] = {0}; uint64_t counts[16] = {0}; uint64_t total = 0;
+      for (uint32_t id = 32; id < 1020; ++id) {
+        const uint64_t c = armcpu_spi_count(id);
+        if (!c) continue;
+        total += c;
+        unsigned k = 16;
+        while (k > 0 && counts[k - 1] < c) --k;
+        if (k >= 16) continue;
+        for (unsigned j = 15; j > k; --j) {counts[j] = counts[j - 1]; ids[j] = ids[j - 1];}
+        counts[k] = c; ids[k] = id;
+      }
+      int n = snprintf(row, sizeof row, "[irq] spi total=%llu top:", (unsigned long long)total);
+      for (unsigned k = 0; k < 16 && counts[k] && n > 0 && n < (int)sizeof row - 24; ++k)
+        n += snprintf(row + n, sizeof row - n, " %u:%llu", ids[k], (unsigned long long)counts[k]);
+      at = put(out, at, cap, row, sizeof row);
+    }
+    if (&boot_lsstore_watch) {
+      boot_lsstore_watch();
+      char lsrow[300];
+      if (boot_lsstore_row(lsrow, sizeof lsrow)) at = put(out, at, cap, lsrow, sizeof lsrow);
+    }
+    if (&boot_kthread_cpu_rows) {
+      static char (*krows)[120];
+      if (!krows) krows = (char (*)[120])IOMalloc(120 * 13);
+      const unsigned kn = krows ? boot_kthread_cpu_rows(krows, 13) : 0;
+      for (unsigned i = 0; i < kn; ++i) at = put(out, at, cap, krows[i], 120);
+    }
+    if (&armcpu_core_timer && &armcpu_core_sgi) {
+      snprintf(row, sizeof row, "[irq cpu] timer %u %u %u %u %u %u %u %u | ipi %u %u %u %u %u %u %u %u",
+               armcpu_core_timer[0], armcpu_core_timer[1], armcpu_core_timer[2], armcpu_core_timer[3], armcpu_core_timer[4],
+               armcpu_core_timer[5], armcpu_core_timer[6], armcpu_core_timer[7], armcpu_core_sgi[0], armcpu_core_sgi[1], armcpu_core_sgi[2],
+               armcpu_core_sgi[3], armcpu_core_sgi[4], armcpu_core_sgi[5], armcpu_core_sgi[6], armcpu_core_sgi[7]);
+      at = put(out, at, cap, row, sizeof row);
+    }
     if (&native_gpu_dcvs && native_gpu_dcvs[0]) {
       snprintf(row, sizeof row, "[gpu dcvs] level=%u changes=%u failed=%u busy=%u%% at 220:%u 295:%u 348:%u 401:%u 475:%u 550:%u 615:%u 680:%u boosts touch=%u wake=%u",
                native_gpu_dcvs[1], native_gpu_dcvs[2], native_gpu_dcvs[3], native_gpu_dcvs[4], native_gpu_dcvs[5], native_gpu_dcvs[6],
@@ -978,6 +1037,24 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
         snprintf(row, sizeof row, "[gpu load] windows with work %u: busy <25%% %u <50%% %u <85%% %u >=85%% %u (at ceiling %u, level %u) longest busy run %ums",
                  w[0], w[1], w[2], w[3], w[4], w[5], w[7], w[6]);
         at = put(out, at, cap, row, sizeof row);
+      }
+      // [gpu thermal] T45: TSENS temperatures in tenths of a degree (- without a reading) and the governor's thermal cap.
+      if (&native_gpu_thermal && native_gpu_thermal) {
+        const volatile int32_t *th = native_gpu_thermal;
+        #define DECI(v) ((v) == INT32_MIN ? -9999 : (v) / 100)
+        snprintf(row, sizeof row, "[gpu thermal] stage=%d samples=%d gpu=%d peak=%d cpu=%d peak=%d ddr=%d aoss=%d (0.1C) cap=%d capped=%d tier changes=%d max tier=%d ctrl=%x/%x",
+                 th[0], th[1], DECI(th[2]), DECI(th[3]), DECI(th[4]), DECI(th[5]), DECI(th[6]), DECI(th[7]), th[8], th[9], th[10], th[11],
+                 (unsigned)th[12], (unsigned)th[13]);
+        at = put(out, at, cap, row, sizeof row);
+        for (unsigned c = 0; c < 2; ++c) {
+          int n = snprintf(row, sizeof row, "[gpu thermal raw] tsens%u C:", c);
+          for (unsigned i = 0; i < 16 && n > 0 && n < (int)sizeof row - 6; ++i) {
+            const int32_t v = th[16 + 16 * c + i];
+            n += v == INT32_MIN ? snprintf(row + n, sizeof row - n, " -") : snprintf(row + n, sizeof row - n, " %d", v / 1000);
+          }
+          at = put(out, at, cap, row, sizeof row);
+        }
+        #undef DECI
       }
     }
   }
@@ -2060,6 +2137,7 @@ static void writer(void *arg, wait_result_t result) {
 // Called by the board page's monitor once a second; starts the writer the first time when sheng-log=1.
 void boot_log_tick(unsigned now) {
   (void)now;
+  if (&boot_lsstore_watch) boot_lsstore_watch();   // T48: from the first tick, before /private/var is mounted
   if (boot_log_started) return;
   boot_log_started = 1;
   // An unattended run must come back however it ends: on the desktop past its deadline (int-229 first suspected) or in a panic seconds

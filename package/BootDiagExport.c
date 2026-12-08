@@ -232,3 +232,63 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
   IOFreeData(chunk, DiagChunk);
   return rc;
 }
+
+// asteroids T48: LaunchServices' database across a boot. lsd rebuilt it at every start (~1-2 min of CPU) because the board's kernel
+// patch dropped it (now kept once a complete store was seen, zzzzzzzzzh-board-ls-store-keep.patch). From the first log round, a
+// thread looks the file (and the syncInterrupted marker) up every 50 ms for 240 s (once the root fs is mounted) and records each change: state 0 the Caches
+// directory is not there yet, 1 directory without the store, 2 the store (with its size), +4 when the marker exists.
+#include <kern/thread.h>
+#include <kern/clock.h>
+#define LS_DIR "/private/var/mobile/Containers/Data/InternalDaemon/BC8E4CFB-35A6-438D-9DC6-CED1E710E236/Library/Caches"
+enum {LsMarks = 24};
+struct ls_mark {uint32_t ms, state, kb;};
+static struct ls_mark *ls_marks;
+static volatile uint32_t ls_marks_n, ls_watch_started;
+static int ls_exists(const char *path, vfs_context_t ctx, uint64_t *size) {
+  vnode_t vp = NULLVP;
+  if (vnode_lookup(path, 0, &vp, ctx)) return 0;
+  if (size) {
+    struct vnode_attr va; VATTR_INIT(&va); VATTR_WANTED(&va, va_data_size);
+    *size = vnode_getattr(vp, &va, ctx) ? 0 : va.va_data_size;
+  }
+  vnode_put(vp);
+  return 1;
+}
+static void ls_watch_thread(void *arg, wait_result_t w) {
+  (void)arg; (void)w;
+  extern struct vnode *rootvnode;
+  while (!__atomic_load_n(&rootvnode, __ATOMIC_ACQUIRE)) IOSleep(50);   // no path lookups before the root fs exists
+  vfs_context_t ctx = vfs_context_create(NULL);
+  uint32_t last = 0xffffffffu;
+  for (unsigned i = 0; i < 4800; ++i) {
+    uint64_t size = 0, ns = 0;
+    uint32_t state = 0;
+    if (ls_exists(LS_DIR, ctx, NULL)) {
+      state = ls_exists(LS_DIR "/com.apple.LaunchServices-33554481-v2.csstore", ctx, &size) ? 2 : 1;
+      if (ls_exists(LS_DIR "/com.apple.LaunchServices.syncInterrupted", ctx, NULL)) state |= 4;
+    }
+    if (state != last && ls_marks_n < LsMarks) {
+      absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+      ls_marks[ls_marks_n] = (struct ls_mark){(uint32_t)(ns / 1000000), state, (uint32_t)(size >> 10)};
+      __atomic_store_n(&ls_marks_n, ls_marks_n + 1, __ATOMIC_RELEASE);
+      last = state;
+    }
+    IOSleep(50);
+  }
+  vfs_context_rele(ctx);
+}
+void boot_lsstore_watch(void) {
+  if (__atomic_exchange_n(&ls_watch_started, 1u, __ATOMIC_ACQ_REL)) return;
+  ls_marks = IOMalloc(sizeof(struct ls_mark) * LsMarks);
+  if (!ls_marks) return;
+  thread_t t;
+  if (kernel_thread_start(ls_watch_thread, NULL, &t) == KERN_SUCCESS) thread_deallocate(t);
+}
+unsigned boot_lsstore_row(char *row, unsigned size) {
+  const uint32_t n = __atomic_load_n(&ls_marks_n, __ATOMIC_ACQUIRE);
+  if (!ls_marks || !n) return 0;
+  int at = snprintf(row, size, "[ls store] ms:state(kb)");
+  for (uint32_t i = 0; i < n && at > 0 && (unsigned)at < size - 24; ++i)
+    at += snprintf(row + at, size - (unsigned)at, " %u:%u(%u)", ls_marks[i].ms, ls_marks[i].state, ls_marks[i].kb);
+  return (unsigned)at;
+}
