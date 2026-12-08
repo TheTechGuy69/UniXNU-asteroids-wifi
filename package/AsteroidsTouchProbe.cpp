@@ -196,6 +196,11 @@ struct Session {
     // Stage 5-6.
     uint8_t *tx, *rx;
     uint32_t reads, xferErrors, statusErrors, crcErrors, idle, initFrames, active, published;
+    // asteroids T47: interrupt-line gating of the report reads. Touch-downs (first active frame after idle) seen with the line low
+    // and high; skipped 10 ms rounds; gated from the start; misses (a touch-down found by the 1 s safety read with the line high) turn
+    // the gating off for good.
+    uint32_t downLow, downHigh, skipped, gateMiss, latched, intrCfg;
+    bool gated, gateOff;
     uint8_t last[24];
     unsigned lastType, lastCount, orient;
     int lastX, lastY;
@@ -286,6 +291,8 @@ void logSummary(const char *when, const Session &x) {
     IOLog("ASTEROIDS TOUCH: %s reports %u xfer errors %u status errors %u crc errors %u idle %u init %u active %u published %u "
           "last type %x n %u at %d,%d\n", when, x.reads, x.xferErrors, x.statusErrors, x.crcErrors, x.idle, x.initFrames, x.active,
           x.published, x.lastType, x.lastCount, x.lastX, x.lastY);
+    IOLog("ASTEROIDS TOUCH: %s gate %s downs low %u high %u skipped %u misses %u edges %u intr_cfg %x\n", when,
+          x.gateOff ? "off" : x.gated ? "on" : "learning", x.downLow, x.downHigh, x.skipped, x.gateMiss, x.latched, x.intrCfg);
 }
 
 // ---- Stage 1 (read-only) ----
@@ -707,8 +714,34 @@ void reportLoop(Session &x, bool publishing) {
     uint8_t frame[kReport];
     unsigned logged = 0, lastPublished = 0;
     uint64_t round = 0;
+    uint64_t lastRead = 0;
+    // T47b: the controller pulses the line (nm70: the first touch-down read the level high), so let TLMM latch falling edges:
+    // INTR_CFG (+8) raw status enable (bit 4), falling-edge detection (2 << 2) with the polarity bit (1), the enable (bit 0) left
+    // clear so nothing reaches the GIC; the target bits stay as they were. INTR_STATUS (+0xc) bit 0 latches; writing 0 clears it.
+    const uintptr_t pin = x.pins[kPinIrq].va;
+    x.intrCfg = rd32(pin, 8);
+    wr32(pin, 8, (x.intrCfg & ~0x1fu) | (1u << 4) | (2u << 2) | (1u << 1));
+    wr32(pin, 0xc, 0);
+    // T47c: gate from the start. Learning needed 10 touch-downs first, so an untouched screen never gated (nm82: 4.5 s a minute);
+    // nm83 saw every touch-down latched on the line (22 low, 0 high, 0 misses). The safety read still turns gating off for good.
+    x.gated = !x.gateOff;
     for (;;) {
         ++round;
+        // T47: the 84-byte SPI read every 10 ms cost ~45 ms of CPU a second on an idle screen (nm69 [kthread cpu]: 4.46 s a minute);
+        // once gated, the cheap TLMM level read decides: read while the line is low (active low), while contacts are down, or once a
+        // second as a safety net.
+        const bool latched = rd32(pin, 0xc) & 1;
+        if (latched) {wr32(pin, 0xc, 0); ++x.latched;}
+        const bool lineLow = latched || !(rd32(pin, 4) & 1);
+        if (x.gated && !lineLow && !lastPublished && round - lastRead < 100) {
+            ++x.skipped;
+            if (!(round % 10)) rows(x);
+            if (!(round % 1000)) logSummary("loop", x);
+            IOSleep(10);
+            continue;
+        }
+        const bool safety = x.gated && !lineLow && !lastPublished;
+        lastRead = round;
         const int rc = ftsRead(x, kRegReport, frame, kReport, false);
         ++x.reads;
         if (!rc || rc == -71) {
@@ -724,6 +757,10 @@ void reportLoop(Session &x, bool publishing) {
                 x.lastType = type; x.lastCount = n;
                 memcpy(x.last, frame, sizeof x.last);
                 if (n) {++x.active; x.lastX = c[0].x; x.lastY = c[0].y;}
+                if (n && !lastPublished && !x.gateOff) {   // a touch-down: was it signalled on the line?
+                    if (lineLow) ++x.downLow; else ++x.downHigh;
+                    if (safety) {++x.gateMiss; x.gated = false; x.gateOff = true;}
+                }
                 if (logged < 32) {
                     ++logged;
                     IOLog("ASTEROIDS TOUCH: frame %u type %x n %u %d,%d raw %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
