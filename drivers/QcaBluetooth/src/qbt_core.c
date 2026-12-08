@@ -204,9 +204,14 @@ void qbt_step(struct qbt *q) {
             control(q, SLEEP_IND); q->tx_state = QBT_ASLEEP; q->idle_at = 0; q->stats.sleep_ind++;
         }
     }
+    if (q->sleep_retry_at && t >= q->sleep_retry_at) q->sleep_retry_at = 0; /* a past retry time must not be a deadline */
     if (q->ibs && q->tx_state == QBT_ASLEEP && !q->rx_awake && !q->tx_length &&
-        !q->command_length && !q->control_length && !q->tx_frame.type && q->clock_on && drained(q)) {
-        if (!q->ops.clock(q->ops.context, false)) {
+        !q->command_length && !q->control_length && !q->tx_frame.type && q->clock_on && !q->sleep_retry_at && drained(q)) {
+        /* A refused stop (bytes arrived meanwhile, RX line busy) is not tried again at once: each attempt cancels and
+         * restarts the UART read, whose completion wakes the worker for the next attempt, so retrying at once spun the
+         * worker (about 36000 attempts for 6 stops in 170 s). */
+        if (q->ops.clock(q->ops.context, false)) q->sleep_retry_at = t + QBT_SLEEP_RETRY;
+        else {
             q->clock_on = false; q->stats.clock_sleeps++;
             /* The platform services the UART while it stops it and may hand over bytes through qbt_receive. A wake
              * indication among them leaves an acknowledgement to send and a peer that is awake: the clock goes back on. */
@@ -227,6 +232,7 @@ uint64_t qbt_deadline(const struct qbt *q) {
     if ((q->command_length || (q->service && q->tx_length)) && idle && q->tx_state != QBT_WAKING) return q->write_retry_at;
     if (q->tx_state == QBT_WAKING && q->retry_at) return q->retry_at;
     if (q->ibs && !q->tx_frame.type && q->tx_state == QBT_AWAKE && q->idle_at && idle) return q->idle_at;
+    if (q->ibs && q->tx_state == QBT_ASLEEP && !q->rx_awake && q->clock_on && q->sleep_retry_at && idle) return q->sleep_retry_at;
     return UINT64_MAX;
 }
 void qbt_set_service(struct qbt *q, bool enabled) {

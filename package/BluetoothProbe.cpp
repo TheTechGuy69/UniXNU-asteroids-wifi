@@ -216,6 +216,10 @@ int clockVote(void *,bool enabled) {
     volatile uint32_t *r=bt.tlmm.va+kRx*4096/4;
     r[2]=0;r[3]=0;pin(kRx,3u);
     r[2]=kRxWakeCfg;barrier();
+    /* Writing the edge-detect configuration latches the raw status by itself (all but 2 of 4558 stops were refused
+     * here), so clear it once configured; a start bit after this point latches it again and refuses the stop. A wake
+     * indication lost in between is repeated by the controller until it is acknowledged. */
+    IODelay(2);r[3]=0;barrier();
     if(!(r[1]&1) || (r[3]&1)) {disarmRxWake();qbt_geni_resume(&bt.geni);return -EBUSY;}
     /* Leave RTS ready so the controller can send its IBS wake indication. */
     uwr(nullptr,0x2ac,0x80000001u);

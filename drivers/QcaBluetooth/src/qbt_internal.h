@@ -18,6 +18,7 @@
 #define QBT_SPEED_REPLY_MS 100u
 #define QBT_SPEED_SETTLE_MS 5u
 #define QBT_TX_IDLE 2000000000ULL
+#define QBT_SLEEP_RETRY 20000000ULL
 enum { QBT_ASLEEP, QBT_WAKING, QBT_AWAKE };
 struct qbt_tx_frame { uint8_t type, header[4], have, need; unsigned body; };
 struct qbt {
@@ -40,6 +41,7 @@ struct qbt {
     uint8_t event[258]; unsigned event_length;
     bool drop;
     uint8_t forward[QBT_CHUNK]; unsigned forward_length, forward_offset;
+    uint64_t sleep_retry_at; /* earliest time to retry a clock stop the platform refused */
 };
 int qbt_command(struct qbt *, uint16_t, const void *, unsigned, uint8_t,
                 uint8_t *, size_t *);
