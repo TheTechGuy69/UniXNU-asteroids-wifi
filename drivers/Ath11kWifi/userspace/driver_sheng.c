@@ -364,6 +364,10 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
     wpa_supplicant_event(driver->context, EVENT_SCAN_STARTED, NULL); break;
   case NW_CONTROL_SCAN_DONE:
     event.scan_info.aborted = view->header.status != NW_CONTROL_OK;
+    /* As driver_nl80211 marks NEW_SCAN_RESULTS: a scan wpa_supplicant did not request (the board's self-test scan) set
+     * radio->external_scan_req_interface at SCAN_STARTED, and only a result event with nl_scan_event clears it. Without it every
+     * radio work (scans, the scan a join starts with) waited for that scan forever (nm94: all scans FAIL-BUSY, joins timed out). */
+    event.scan_info.nl_scan_event = 1;
     wpa_supplicant_event(driver->context, EVENT_SCAN_RESULTS, &event); break;
   case NW_CONTROL_AUTH_FRAME:
     if (!frame || length < 30) break;

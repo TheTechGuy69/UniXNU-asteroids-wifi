@@ -230,7 +230,7 @@ void lx_sleep_us(unsigned int us) {
   else lx_delay_ms(us / 1000 + (us % 1000 != 0));
 }
 void lx_warn(const char *f, int l) { const char *b = f; for (const char *c = f; *c; c++) if (*c == '/') b = c + 1; lx_log(4, "warning at %s:%d", b, l); }
-void lx_bug(const char *f, int l) { lx_log(3, "bug at %s:%d", f, l); lx_plat->halt(); for (;;) {} }
+void lx_bug(const char *f, int l) { const char *b = f; for (const char *c = f; *c; c++) if (*c == '/') b = c + 1; lx_log(3, "bug at %s:%d", b, l); lx_plat->halt(); for (;;) {} }
 void (*lx_log_tap)(int level, const char *line);
 void lx_log(int level, const char *fmt, ...) {
   char b[256]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap); lx_plat->log(level, b);

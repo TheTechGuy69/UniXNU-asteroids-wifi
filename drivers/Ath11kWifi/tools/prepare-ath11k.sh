@@ -197,6 +197,24 @@ assert 'void nw_board_mac' in s
 open(dst, 'w').write(s)
 PY
 grep -q 'nw_board_mac(ar->mac_addr)' $O/mac.c || { echo "mac.c patch missed" >&2; exit 1; }
+# The channel list update waits up to 20 s for the 802.11d (country) offload scan whenever ar->state_11d is not IDLE. Creating the
+# station interface sets PREPARING, which only a regular scan ends; each join re-creates the interface and changes the regulatory
+# domain without scanning, so the update waited the whole 20 s every time. Linux runs that work on its own thread; here all ath11k
+# work shares one dispatcher, so the join waited behind it and missed its 30 s deadline (nm90, nm91b: every join timed out with no
+# authentication sent), and an interface removal nested inside the wait cancelled the waiting work, a shim BUG (nm26, nm91, nm91b).
+# The copy does not wait: the channel list goes to the firmware at once, as before the 11d offload support.
+rm -f $O/reg.c
+python3 - "$A/reg.c" "$O/reg.c" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+s = open(src).read()
+old = '\t\tif (ar->state_11d != ATH11K_11D_IDLE) {\n\t\t\tleft = wait_for_completion_timeout(&ar->completed_11d_scan,\n'
+assert s.count(old) == 1, "reg.c 11d wait mark"
+s = s.replace(old, '\t\tif (0) { /* Ath11kWifi: no 11d wait (tools/prepare-ath11k.sh) */\n'
+              '\t\t\tleft = wait_for_completion_timeout(&ar->completed_11d_scan,\n', 1)
+open(dst, 'w').write(s)
+PY
+grep -q 'if (0) { /\* Ath11kWifi: no 11d wait' $O/reg.c || { echo "reg.c patch missed" >&2; exit 1; }
 # The capability reply carries the open-loop voltage the chip's CX rail needs (voltage_mv; icnss2 votes the "qcom,vreg_ol_cpr" rail, smpb3
 # here, to it). ath11k decodes it and drops it: the copy of qmi.c logs it and leaves it in nw_wifi_cpr_mv for the board.
 rm -f $O/qmi.c
