@@ -1,0 +1,1634 @@
+iOS 27: 16 KiB-signed images authenticated at first use (boot argument cs-lazy=1), from UniXNU's macOS 27.3 profile
+(profiles/os/macos-27.3-26C5035r/patches/xnu-12377, rponeawa): cshash-native4k-stats, cshash-native4k-parallel,
+cshash-native4k-lazy, cssha-digest-time, memwired-cs-lazy-page-chunks, cshash-signed-text-revalidation and
+cshash-compressed-text-revalidation, combined against this board's tree. Only the lazy patch's page-validation hunk
+needed new context (the macOS profile has an executable-page check before it).
+
+Without cs-lazy=1 a 16 KiB-signed image is still read and hashed whole when its signature is added (now on every
+processor for images above 32 MiB); with it, adding a signature reads nothing and each 16 KiB block is authenticated
+when one of its 4 KiB pages is first validated. nm88: launchd read and hashed the 5.25 GB dyld shared cache in the
+first ~40 s of every boot.
+--- a/bsd/kern/decmpfs.c
++++ b/bsd/kern/decmpfs.c
+@@ -1596,7 +1596,18 @@
+ 	if (!err && verify_block_size) {
+ 		size_t cur_verify_block_size = verify_block_size;
+ 
+-		if ((err = VNOP_VERIFY(vp, uplPos, vec.buf, rounded_uplSize, &cur_verify_block_size, NULL, 0, NULL, NULL))) {
++		extern void *cs_text_fixup_signed_copy(struct vnode *, off_t, const void *, size_t);
++		void *signed_data = cs_text_fixup_signed_copy(vp, uplPos, vec.buf, rounded_uplSize);
++		if (signed_data) {
++			printf("decmpfs: signed-text verification snapshot %s offset=%lld bytes=%u\n",
++			    vp->v_name, (long long)uplPos, (unsigned)rounded_uplSize);
++		}
++		err = VNOP_VERIFY(vp, uplPos, signed_data ? signed_data : vec.buf, rounded_uplSize,
++		    &cur_verify_block_size, NULL, 0, NULL, NULL);
++		if (signed_data) {
++			kfree_data(signed_data, rounded_uplSize);
++		}
++		if (err) {
+ 			ErrorLogWithPath("Verification failed with error %d, uplPos = %lld, uplSize = %d, did_read = %d, valid_pages = %d, invalid_pages = %d, tail_page_valid = %d\n",
+ 			    err, (long long)uplPos, (int)rounded_uplSize, (int)did_read, num_valid_pages, num_invalid_pages, file_tail_page_valid);
+ 		}
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -1795,6 +1795,15 @@
+ 						printf("validating initial pages of %s\n", vp->v_name);
+ 					}
+ 
++					/*
++					 * cs-lazy=1: nothing was read when the signature was added, so the 16 KiB blocks of these
++					 * pages are authenticated here, where paging the file in is allowed. A block that cannot
++					 * be read leaves its pages not validated, a block that differs from its signed hash
++					 * taints them, and both fail below as before.
++					 */
++					(void)cs_native4k_lazy_authenticate(vp, (memory_object_offset_t)file_offset, alloc_size,
++					    CS_LAZY_SITE_LOADER);
++
+ 					while (off < alloc_size && ret == LOAD_SUCCESS) {
+ 						tainted = CS_VALIDATE_TAINTED;
+ 
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -67,6 +67,9 @@
+ #include <kern/kalloc.h>
+ #include <kern/zalloc.h>
+ #include <kern/thread.h>
++#include <kern/recount.h>
++#include <mach/thread_act.h>
++#include <machine/machine_routines.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_pageout.h>
+ #include <vm/vm_map.h>
+@@ -105,6 +108,10 @@
+ static kern_return_t ubc_cs_convert_to_multilevel_hash(struct cs_blob *blob);
+ #if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
+ static int cs_native4k_prepare(vnode_t vp, struct cs_blob *blob);
++static int cs_native4k_prepare_measured(vnode_t vp, struct cs_blob *blob, bool image_activation);
++static void cs_native4k_forget(struct cs_blob *blob);
++static int cs_native4k_lazy_prepare(vnode_t vp, struct cs_blob *blob);
++static void cs_native4k_lazy_free(struct cs_blob *blob);
+ #endif
+ 
+ ZONE_DEFINE_TYPE(ubc_info_zone, "ubc_info zone", struct ubc_info,
+@@ -3961,7 +3968,15 @@
+ static void
+ cs_blob_cleanup(struct cs_blob *blob)
+ {
++#if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
++	if (blob->csb_native4k_lazy != NULL) {
++		cs_native4k_lazy_free(blob);
++	}
++#endif
+ 	if (blob->csb_native4k_hashes != NULL) {
++#if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
++		cs_native4k_forget(blob);
++#endif
+ 		kmem_free(kernel_map, (vm_offset_t)blob->csb_native4k_hashes,
+ 		    blob->csb_native4k_hashes_size);
+ 		blob->csb_native4k_hashes = NULL;
+@@ -4983,7 +4998,7 @@
+ 
+ #if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
+ 	/* Authenticate before publishing the signed object or taking its locks. */
+-	error = cs_native4k_prepare(vp, &tmp_blob);
++	error = cs_native4k_prepare_measured(vp, &tmp_blob, imgp != NULL);
+ 	if (error != 0) {
+ 		goto out;
+ 	}
+@@ -5854,6 +5869,11 @@
+ 	cs_mtime->tv_nsec = uip->cs_mtime.tv_nsec;
+ }
+ 
++/* The pager owns the vnode while code signing examines its resident pages. */
++extern struct vnode *vnode_pager_lookup_vnode(memory_object_t pager);
++static void cs_text_fixup_hash(struct vnode *vp, memory_object_offset_t offset, const void *data,
++    size_t length, const struct cs_hash *md, union cs_hash_union *ctx);
++
+ unsigned long cs_validate_page_no_hash = 0;
+ unsigned long cs_validate_page_bad_hash = 0;
+ #if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
+@@ -5865,6 +5885,51 @@
+  * hashing, and the bytes read. */
+ uint64_t cs_native4k_read_ticks = 0, cs_native4k_hash_ticks = 0, cs_native4k_bytes = 0;
+ extern uint64_t mach_absolute_time(void);
++
++/*
++ * The digests alone. cs_native4k_hash_ticks is the wall time of a window that also holds, in the lazy form, the
++ * allocation and protection of a chunk, the lock that records an answer and any time the thread waited for a processor,
++ * summed over every thread in it at once. These count, per original block, only the cs_init/cs_update/cs_final calls of
++ * the block and of its 4 KiB parts: the wall ticks, the ticks the thread itself ran (recount), and the bytes they hashed,
++ * by the type of the core the block ended on ([0] efficiency cores, [1] the others). Bytes over CPU ticks is the rate of
++ * the digest implementation; wall over CPU is the waiting. In the lazy form chunk_ticks/chunks_made is the making of
++ * chunks and record_ticks the recording of answers, both inside the hash window. A measurement, never read to decide.
++ */
++uint64_t cs_native4k_digest_wall[2], cs_native4k_digest_cpu[2], cs_native4k_digest_bytes[2];
++uint64_t cs_native4k_chunk_ticks = 0, cs_native4k_record_ticks = 0;
++unsigned long cs_native4k_chunks_made = 0;
++
++struct cs_native4k_clock {
++	uint64_t        wall;
++	uint64_t        cpu;
++};
++
++/* recount reads the running thread's time with interrupts off. */
++static void
++cs_native4k_clock_start(struct cs_native4k_clock *clock)
++{
++	const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
++	clock->wall = mach_absolute_time();
++	clock->cpu = recount_current_thread_time_mach();
++	ml_set_interrupts_enabled(enabled);
++}
++
++static void
++cs_native4k_clock_stop(const struct cs_native4k_clock *clock, uint64_t bytes)
++{
++	const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
++	const uint64_t wall = mach_absolute_time() - clock->wall;
++	const uint64_t cpu = recount_current_thread_time_mach() - clock->cpu;
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	const unsigned int id = (unsigned int)cpu_number();
++	const unsigned int kind = (topology != NULL && topology->cpus != NULL && id < topology->num_cpus &&
++	    topology->cpus[id].cpu_id == id && topology->cpus[id].cluster_type == CLUSTER_TYPE_E) ? 0 : 1;
++	ml_set_interrupts_enabled(enabled);
++
++	os_atomic_add(&cs_native4k_digest_wall[kind], wall, relaxed);
++	os_atomic_add(&cs_native4k_digest_cpu[kind], cpu, relaxed);
++	os_atomic_add(&cs_native4k_digest_bytes[kind], bytes, relaxed);
++}
+ 
+ /* The original signed 16K hash authenticates the whole immutable input
+  * buffer first. Only then derive native-page digests from that same buffer.
+@@ -5877,72 +5942,63 @@
+ #define CS_NATIVE4K_CHUNK       (1024 * 1024)
+ #define CS_NATIVE4K_UNCACHED    (32 * 1024 * 1024)
+ 
+-__attribute__((noinline))
+-static int
+-cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
++/*
++ * The pass over one image. Each thread of it takes the next chunk, reads it into a buffer of its own and authenticates and derives
++ * as described above; the first error ends the pass for every thread. An image above CS_NATIVE4K_UNCACHED is shared between the
++ * caller and one helper thread per further processor: the files of the dyld shared cache are several gigabytes that
++ * launchd registers one after the other before the first daemon starts.
++ */
++struct cs_native4k_pass {
++	vnode_t                 vp;
++	struct cs_blob          *blob;
++	const CS_CodeDirectory  *cd;
++	const struct cs_hash    *md;
++	vm_offset_t             storage;
++	uint64_t                limit;
++	int                     ioflags;
++	kauth_cred_t            cred;
++	_Atomic uint64_t        next;           /* offset of the next chunk nobody has taken */
++	_Atomic int             error;          /* the first error */
++	lck_mtx_t               lock;
++	unsigned int            helpers;        /* helper threads still running, under the lock */
++};
++static LCK_GRP_DECLARE(cs_native4k_pass_grp, "cs_native4k_pass");
++
++static void
++cs_native4k_pass_run(struct cs_native4k_pass *pass)
+ {
+-	const CS_CodeDirectory *cd = blob->csb_cd;
+-	const struct cs_hash *md = blob->csb_hashtype;
+-	vm_offset_t storage = 0;
+-	vm_size_t allocation = 0, count = 0;
+-	uint8_t *buffer = NULL;
+-	uint64_t limit, offset, chunk;
+-	int error = EBADEXEC, ioflags;
+-	kern_return_t kr;
++	const CS_CodeDirectory *cd = pass->cd;
++	const struct cs_hash *md = pass->md;
++	const struct cs_blob *blob = pass->blob;
++	uint8_t *buffer = kalloc_data(CS_NATIVE4K_CHUNK, Z_WAITOK);
++	int error = 0;
+ 
+-	if (blob->csb_hash_pageshift <= PAGE_SHIFT) {
+-		return 0;
+-	}
+-	if (PAGE_SHIFT != 12 || blob->csb_hash_pageshift != 14 || cd == NULL || md == NULL ||
+-	    md->cs_size == 0 || md->cs_size > CS_HASH_MAX_SIZE ||
+-	    md->cs_digest_size > CS_HASH_MAX_SIZE || blob->csb_base_offset < 0 ||
+-	    (blob->csb_base_offset & PAGE_MASK) || blob->csb_hash_firstlevel_pageshift ||
+-	    ((ntohl(cd->version) >= CS_SUPPORTSSCATTER) && ntohl(cd->scatterOffset))) {
+-		return ENOTSUP;
+-	}
+-	limit = ntohl(cd->codeLimit);
+-	if (!limit || ((ntohl(cd->version) >= CS_SUPPORTSCODELIMIT64) &&
+-	    ntohll(cd->codeLimit64) && ntohll(cd->codeLimit64) != limit) ||
+-	    ntohl(cd->nCodeSlots) != ((limit + 16383) >> 14)) {
+-		return ENOTSUP;
+-	}
+-	count = (limit + PAGE_MASK) >> PAGE_SHIFT;
+-	if (os_mul_overflow(count, (vm_size_t)md->cs_size, &allocation) ||
+-	    round_page_overflow(allocation, &allocation)) {
+-		return EOVERFLOW;
+-	}
+-	kr = kmem_alloc(kernel_map, &storage, allocation,
+-	    KMA_KOBJECT | KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_SECURITY);
+-	if (kr != KERN_SUCCESS) {
+-		return ENOMEM;
+-	}
+-	buffer = kalloc_data(CS_NATIVE4K_CHUNK, Z_WAITOK);
+ 	if (buffer == NULL) {
+ 		error = ENOMEM;
+-		goto out;
+ 	}
+-	/* Executables are faulted in right after their signature is added and stay cached. */
+-	ioflags = limit > CS_NATIVE4K_UNCACHED ? IO_NOCACHE : 0;
+-	for (chunk = 0; chunk < limit; chunk += CS_NATIVE4K_CHUNK) {
+-		size_t chunk_length = MIN((uint64_t)CS_NATIVE4K_CHUNK, limit - chunk);
++	while (error == 0 && os_atomic_load(&pass->error, relaxed) == 0) {
++		const uint64_t chunk = os_atomic_add_orig(&pass->next, (uint64_t)CS_NATIVE4K_CHUNK, relaxed);
++		if (chunk >= pass->limit) {
++			break;
++		}
++		size_t chunk_length = MIN((uint64_t)CS_NATIVE4K_CHUNK, pass->limit - chunk);
+ 		int resid = 0;
+ 		off_t position;
+ 		if (os_add_overflow(blob->csb_base_offset, (off_t)chunk, &position)) {
+ 			error = EOVERFLOW;
+-			goto out;
++			break;
+ 		}
+ 		const uint64_t read_start = mach_absolute_time();
+-		error = vn_rdwr(UIO_READ, vp, (caddr_t)buffer, (int)chunk_length, position,
+-		    UIO_SYSSPACE, ioflags, vfs_context_ucred(vfs_context_current()),
+-		    &resid, current_proc());
++		error = vn_rdwr(UIO_READ, pass->vp, (caddr_t)buffer, (int)chunk_length, position,
++		    UIO_SYSSPACE, pass->ioflags, pass->cred, &resid, current_proc());
+ 		const uint64_t hash_start = mach_absolute_time();
+ 		os_atomic_add(&cs_native4k_read_ticks, hash_start - read_start, relaxed);
+ 		os_atomic_add(&cs_native4k_bytes, (uint64_t)chunk_length, relaxed);
+ 		if (error || resid) {
+ 			error = error ? error : EIO;
+-			goto out;
++			break;
+ 		}
+-		for (size_t block = 0; block < chunk_length; block += 16384) {
++		for (size_t block = 0; block < chunk_length && error == 0; block += 16384) {
+ 			union cs_hash_union ctx;
+ 			uint8_t digest[CS_HASH_MAX_SIZE];
+ 			const uint8_t *expected;
+@@ -5950,32 +6006,136 @@
+ 			const char *lower = blob->csb_mem_kaddr;
+ 			const char *upper = lower + blob->csb_mem_size;
+ 			size_t length = MIN((size_t)16384, chunk_length - block);
+-			offset = chunk + block;
++			const uint64_t offset = chunk + block;
+ 			expected = hashes(cd, (uint32_t)(offset >> 14), md->cs_size, lower, upper);
+ 			if (expected == NULL) {
+ 				error = EBADEXEC;
+-				goto out;
++				break;
+ 			}
++			struct cs_native4k_clock clock;
++			cs_native4k_clock_start(&clock);
+ 			md->cs_init(&ctx);
+-			md->cs_update(&ctx, data, length);
++			cs_text_fixup_hash(pass->vp, (memory_object_offset_t)blob->csb_base_offset + offset,
++			    data, length, md, &ctx);
+ 			md->cs_final(digest, &ctx);
+ 			if (bcmp(expected, digest, md->cs_size)) {
++				cs_native4k_clock_stop(&clock, (uint64_t)length);
+ 				os_atomic_inc(&cs_validate_page_bad_hash, relaxed);
+ 				error = EBADEXEC;
+-				goto out;
++				break;
+ 			}
+ 			os_atomic_inc(&cs_native4k_full_blocks, relaxed);
+ 			for (size_t sub = 0; sub < length; sub += PAGE_SIZE) {
+ 				size_t bytes = MIN((size_t)PAGE_SIZE, length - sub);
+ 				vm_size_t index = (offset + sub) >> PAGE_SHIFT;
+ 				md->cs_init(&ctx);
+-				md->cs_update(&ctx, data + sub, bytes);
++				cs_text_fixup_hash(pass->vp, (memory_object_offset_t)blob->csb_base_offset + offset + sub,
++				    data + sub, bytes, md, &ctx);
+ 				md->cs_final(digest, &ctx);
+-				memcpy((void *)(storage + index * md->cs_size), digest, md->cs_size);
++				memcpy((void *)(pass->storage + index * md->cs_size), digest, md->cs_size);
+ 			}
++			cs_native4k_clock_stop(&clock, 2 * (uint64_t)length);
+ 		}
+ 		os_atomic_add(&cs_native4k_hash_ticks, mach_absolute_time() - hash_start, relaxed);
+ 	}
++	if (error != 0) {
++		int none = 0;
++		(void)os_atomic_cmpxchgv(&pass->error, 0, error, &none, relaxed);
++	}
++	if (buffer != NULL) {
++		kfree_data(buffer, CS_NATIVE4K_CHUNK);
++	}
++}
++
++static void
++cs_native4k_pass_helper(void *parameter, __unused wait_result_t result)
++{
++	struct cs_native4k_pass *pass = parameter;
++
++	cs_native4k_pass_run(pass);
++	lck_mtx_lock(&pass->lock);
++	if (--pass->helpers == 0) {
++		wakeup(&pass->helpers);
++	}
++	lck_mtx_unlock(&pass->lock);
++	thread_terminate(current_thread());
++}
++
++__attribute__((noinline))
++static int
++cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
++{
++	const CS_CodeDirectory *cd = blob->csb_cd;
++	const struct cs_hash *md = blob->csb_hashtype;
++	vm_offset_t storage = 0;
++	vm_size_t allocation = 0, count = 0;
++	uint64_t limit;
++	int error = EBADEXEC;
++	kern_return_t kr;
++
++	if (blob->csb_hash_pageshift <= PAGE_SHIFT) {
++		return 0;
++	}
++	if (PAGE_SHIFT != 12 || blob->csb_hash_pageshift != 14 || cd == NULL || md == NULL ||
++	    md->cs_size == 0 || md->cs_size > CS_HASH_MAX_SIZE ||
++	    md->cs_digest_size > CS_HASH_MAX_SIZE || blob->csb_base_offset < 0 ||
++	    (blob->csb_base_offset & PAGE_MASK) || blob->csb_hash_firstlevel_pageshift ||
++	    ((ntohl(cd->version) >= CS_SUPPORTSSCATTER) && ntohl(cd->scatterOffset))) {
++		return ENOTSUP;
++	}
++	limit = ntohl(cd->codeLimit);
++	if (!limit || ((ntohl(cd->version) >= CS_SUPPORTSCODELIMIT64) &&
++	    ntohll(cd->codeLimit64) && ntohll(cd->codeLimit64) != limit) ||
++	    ntohl(cd->nCodeSlots) != ((limit + 16383) >> 14)) {
++		return ENOTSUP;
++	}
++	count = (limit + PAGE_MASK) >> PAGE_SHIFT;
++	if (os_mul_overflow(count, (vm_size_t)md->cs_size, &allocation) ||
++	    round_page_overflow(allocation, &allocation)) {
++		return EOVERFLOW;
++	}
++	kr = kmem_alloc(kernel_map, &storage, allocation,
++	    KMA_KOBJECT | KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_SECURITY);
++	if (kr != KERN_SUCCESS) {
++		return ENOMEM;
++	}
++
++	struct cs_native4k_pass pass = {
++		.vp = vp, .blob = blob, .cd = cd, .md = md, .storage = storage, .limit = limit,
++		/* Executables are faulted in right after their signature is added and stay cached. */
++		.ioflags = limit > CS_NATIVE4K_UNCACHED ? IO_NOCACHE : 0,
++		.cred = vfs_context_ucred(vfs_context_current()),
++	};
++	lck_mtx_init(&pass.lock, &cs_native4k_pass_grp, LCK_ATTR_NULL);
++	if (limit > CS_NATIVE4K_UNCACHED) {
++		/* The caller holds the vnode, the blob and the credential until every helper has ended. */
++		const uint64_t chunks = (limit + CS_NATIVE4K_CHUNK - 1) / CS_NATIVE4K_CHUNK;
++		for (uint32_t cpu = 1; cpu < ml_get_cpu_count() && cpu < chunks; cpu++) {
++			thread_t helper = THREAD_NULL;
++			lck_mtx_lock(&pass.lock);
++			pass.helpers++;
++			lck_mtx_unlock(&pass.lock);
++			if (kernel_thread_start(cs_native4k_pass_helper, &pass, &helper) != KERN_SUCCESS) {
++				lck_mtx_lock(&pass.lock);
++				pass.helpers--;
++				lck_mtx_unlock(&pass.lock);
++				break;
++			}
++			thread_deallocate(helper);
++		}
++	}
++	cs_native4k_pass_run(&pass);
++	lck_mtx_lock(&pass.lock);
++	while (pass.helpers != 0) {
++		(void)msleep(&pass.helpers, &pass.lock, PVFS, "cs_native4k", NULL);
++	}
++	lck_mtx_unlock(&pass.lock);
++	lck_mtx_destroy(&pass.lock, &cs_native4k_pass_grp);
++	error = os_atomic_load(&pass.error, relaxed);
++	if (error != 0) {
++		goto out;
++	}
++
+ 	kr = mach_vm_protect(kernel_map, storage, allocation, FALSE, VM_PROT_READ);
+ 	if (kr != KERN_SUCCESS) {
+ 		error = EPERM;
+@@ -5988,12 +6148,657 @@
+ 	os_atomic_inc(&cs_native4k_ready_blobs, relaxed);
+ 	error = 0;
+ out:
+-	kfree_data(buffer, CS_NATIVE4K_CHUNK);
+ 	if (storage) {
+ 		kmem_free(kernel_map, storage, allocation);
+ 	}
+ 	return error;
+ }
++
++/*
++ * What loading signatures with 16 KiB hash pages costs on this kernel, for sysctl vm.cs_native4k_stats and a board's log.
++ * cs_native4k_prepare reads such an image up to its code limit and hashes it twice when its signature is added, in the
++ * thread that adds it. The classes say who waits: [0] an image activation (exec), [1] a library or bundle whose signature
++ * dyld registers (F_ADDFILESIGS), [2] either kind above CS_NATIVE4K_UNCACHED (the dyld shared cache files and any other
++ * image that large), read uncached and so read again when their pages fault. Each has its blobs, the bytes read and the
++ * ticks spent in the prepare.
++ * cs_native4k_touched counts the original 16 KiB blocks that had a page validated at least once ([1]: those of class 2
++ * blobs): a kernel that authenticated a block when one of its pages is first validated would have read and hashed only
++ * these. The table numbers are the wired bytes of derived hashes held now and at most. Nothing here changes what is read,
++ * accepted or refused.
++ * With cs-lazy=1 (below) a blob is counted in its class with its code limit and the time of its set-up only; the read
++ * and hash times, the bytes and the blocks hashed then are those of the blocks authenticated at their first use, and the
++ * table numbers are the tables of chunk pointers and the chunks allocated so far.
++ */
++struct cs_native4k_class {
++	uint64_t        blobs;
++	uint64_t        bytes;
++	uint64_t        ticks;
++};
++struct cs_native4k_class cs_native4k_classes[3];
++unsigned long cs_native4k_touched[2];
++unsigned long cs_native4k_table_bytes = 0;
++unsigned long cs_native4k_table_bytes_peak = 0;
++unsigned long cs_native4k_released_blobs = 0;
++unsigned long cs_native4k_refused_blobs = 0;
++/* The longest single prepare: its ticks, bytes and file name, under the lock. */
++static LCK_GRP_DECLARE(cs_native4k_lck_grp, "cs_native4k");
++static LCK_MTX_DECLARE(cs_native4k_longest_lock, &cs_native4k_lck_grp);
++static uint64_t cs_native4k_longest_ticks = 0;
++static uint64_t cs_native4k_longest_bytes = 0;
++static char cs_native4k_longest_name[32];
++
++/* One bit per original 16 KiB block of a blob with csb_native4k_hash_count derived hashes, in 32 bit words. */
++static vm_size_t
++cs_native4k_touched_words(vm_size_t hash_count)
++{
++	return (((hash_count + 3) >> 2) + 31) >> 5;
++}
++
++static int
++cs_native4k_prepare_measured(vnode_t vp, struct cs_blob *blob, bool image_activation)
++{
++	if (blob->csb_hash_pageshift <= PAGE_SHIFT) {
++		return 0;
++	}
++
++	const uint64_t start = mach_absolute_time();
++	int error = cs_native4k_lazy ? cs_native4k_lazy_prepare(vp, blob) : 0;
++	if (error == 0 && blob->csb_native4k_lazy == NULL) {
++		error = cs_native4k_prepare(vp, blob);
++	}
++	const uint64_t ticks = mach_absolute_time() - start;
++
++	if (error != 0 || (blob->csb_native4k_hashes == NULL && blob->csb_native4k_lazy == NULL)) {
++		os_atomic_inc(&cs_native4k_refused_blobs, relaxed);
++		return error;
++	}
++
++	const uint64_t bytes = ntohl(blob->csb_cd->codeLimit);
++	struct cs_native4k_class *counts =
++	    &cs_native4k_classes[bytes > CS_NATIVE4K_UNCACHED ? 2 : (image_activation ? 0 : 1)];
++	os_atomic_inc(&counts->blobs, relaxed);
++	os_atomic_add(&counts->bytes, bytes, relaxed);
++	os_atomic_add(&counts->ticks, ticks, relaxed);
++
++	/* A lazy blob has no such table; its own were counted when they were made. */
++	const unsigned long table_bytes =
++	    os_atomic_add(&cs_native4k_table_bytes, (unsigned long)blob->csb_native4k_hashes_size, relaxed);
++	if (table_bytes > os_atomic_load(&cs_native4k_table_bytes_peak, relaxed)) {
++		os_atomic_store(&cs_native4k_table_bytes_peak, table_bytes, relaxed);
++	}
++
++	/* Without the map the blob works the same and its blocks are not counted. */
++	blob->csb_native4k_touched = kalloc_data(
++		cs_native4k_touched_words(blob->csb_native4k_hash_count) * sizeof(uint32_t), Z_WAITOK | Z_ZERO);
++
++	if (ticks > os_atomic_load(&cs_native4k_longest_ticks, relaxed)) {
++		const char *name = vnode_getname(vp);
++		lck_mtx_lock(&cs_native4k_longest_lock);
++		if (ticks > cs_native4k_longest_ticks) {
++			os_atomic_store(&cs_native4k_longest_ticks, ticks, relaxed);
++			cs_native4k_longest_bytes = bytes;
++			strlcpy(cs_native4k_longest_name, name != NULL ? name : "?", sizeof(cs_native4k_longest_name));
++		}
++		lck_mtx_unlock(&cs_native4k_longest_lock);
++		if (name != NULL) {
++			vnode_putname(name);
++		}
++	}
++	return 0;
++}
++
++/* The blob's derived hashes are about to be freed: take them out of the count and free its map of touched blocks. */
++static void
++cs_native4k_forget(struct cs_blob *blob)
++{
++	os_atomic_sub(&cs_native4k_table_bytes, (unsigned long)blob->csb_native4k_hashes_size, relaxed);
++	os_atomic_inc(&cs_native4k_released_blobs, relaxed);
++	if (blob->csb_native4k_touched != NULL) {
++		kfree_data(blob->csb_native4k_touched,
++		    cs_native4k_touched_words(blob->csb_native4k_hash_count) * sizeof(uint32_t));
++		blob->csb_native4k_touched = NULL;
++	}
++}
++
++/* A page with this derived hash index is being validated: count its original block the first time. */
++static void
++cs_native4k_touch(const struct cs_blob *blob, vm_size_t index, bool uncached)
++{
++	uint32_t *map = blob->csb_native4k_touched;
++	const vm_size_t block = index >> 2;
++	const uint32_t bit = 1U << (block & 31);
++
++	if (map == NULL || (os_atomic_or_orig(&map[block >> 5], bit, relaxed) & bit) != 0) {
++		return;
++	}
++	os_atomic_inc(&cs_native4k_touched[0], relaxed);
++	if (uncached) {
++		os_atomic_inc(&cs_native4k_touched[1], relaxed);
++	}
++}
++
++/*
++ * The lazy form, boot argument cs-lazy=1 (fixed at boot, so a blob is of one form for its life). Adding a signature
++ * reads nothing. An original 16 KiB block is authenticated when one of its 4 KiB pages is first validated: its pages are
++ * paged in one after the other and copied into a private buffer, the buffer is hashed and compared with the block's
++ * slot of the code directory, and only on a match the hashes of its 4 KiB parts, made from that same buffer, are
++ * recorded and the block becomes ready. A page is then validated against its recorded hash, as in the eager form, so
++ * no byte is accepted that the signed 16 KiB hash does not cover: any buffer that matches the signed hash holds the
++ * signed bytes, whatever the file did meanwhile and however many threads authenticate the block at once. A block whose
++ * buffer does not match becomes bad, and its pages are answered tainted, unless another thread's buffer made it ready.
++ * A block that is neither is answered "not validated, not tainted", the answer for a page without a hash: nothing
++ * accepts the page, no page is marked, and the VM, which asks cs_native4k_lazy_pending before each validation,
++ * authenticates and comes back.
++ *
++ * The states and the derived hashes live in chunks of 31 blocks (one page for 496 KiB of the file), allocated when
++ * a block of theirs is first authenticated and found through a table of chunk pointers. Table and chunks are mapped
++ * read-only before they can be reached, as the eager table is, and are written through the physical aperture, the way
++ * the read-only zone allocator writes its elements on a kernel without a monitor (pmap_ro_zone_memcpy). The pointer to
++ * the table is a field of the blob, which is in that read-only zone.
++ *
++ * Instead of the eager form's refusal of a whole image at load: the structural checks are the same, an image shorter
++ * than its code limit is refused, and a block that does not match its signed hash is found when it is first used and
++ * taints its pages, which is what a kernel with native 16 KiB pages does page by page.
++ */
++#define CS_LAZY_BLOCK           16384
++#define CS_LAZY_SLOT            32      /* bytes kept per derived hash; a larger hash keeps the blob eager */
++/*
++ * One page per chunk. The blocks a boot authenticates are sparse inside the files of the dyld shared cache: with
++ * four-page chunks of 127 blocks, 43685 authenticated blocks held about 34 MiB of chunks, about 20 blocks per chunk,
++ * so more than 80 % of that wired memory held no answer. A smaller chunk holds the same answers with less unused.
++ */
++#define CS_LAZY_CHUNK_BLOCKS    31
++#define CS_LAZY_CHUNK_SIZE      4096
++#define CS_LAZY_UNKNOWN         0
++#define CS_LAZY_READY           1
++#define CS_LAZY_BAD             2
++/* The answer of cs_validate_hash for a block that is not authenticated, kept inside this file. */
++#define CS_VALIDATE_UNREADY     0x80000000
++
++struct cs_native4k_lazy_chunk {
++	_Atomic uint8_t state[CS_LAZY_CHUNK_BLOCKS + 1];
++	uint8_t         hash[CS_LAZY_CHUNK_BLOCKS][CS_LAZY_BLOCK / 4096][CS_LAZY_SLOT];
++	uint8_t         unused[CS_LAZY_CHUNK_SIZE - (CS_LAZY_CHUNK_BLOCKS + 1) -
++	    CS_LAZY_CHUNK_BLOCKS * (CS_LAZY_BLOCK / 4096) * CS_LAZY_SLOT];
++};
++_Static_assert(sizeof(struct cs_native4k_lazy_chunk) == CS_LAZY_CHUNK_SIZE, "a chunk is one page");
++
++struct cs_native4k_lazy {
++	vm_size_t       allocation;     /* bytes of this table */
++	uint32_t        blocks;         /* original blocks up to the code limit */
++	uint32_t        chunks;
++	struct cs_native4k_lazy_chunk *_Atomic chunk[];
++};
++
++TUNABLE(uint32_t, cs_native4k_lazy, "cs-lazy", 0);
++unsigned long cs_native4k_lazy_blobs = 0;       /* blobs added in the lazy form */
++unsigned long cs_native4k_lazy_blocks = 0;      /* blocks authenticated, ready */
++unsigned long cs_native4k_lazy_bad = 0;         /* blocks that did not match their signed hash */
++unsigned long cs_native4k_lazy_errors = 0;      /* authentications that could not read or allocate */
++unsigned long cs_native4k_lazy_unready = 0;     /* validations answered "not authenticated" */
++uint64_t cs_native4k_lazy_ticks = 0;            /* inside the authentications */
++unsigned long cs_native4k_lazy_counts[CS_LAZY_COUNTERS];
++/* Held only to record an answer, never across a read. */
++static LCK_MTX_DECLARE(cs_native4k_lazy_lock, &cs_native4k_lck_grp);
++
++void
++cs_native4k_lazy_count(unsigned int counter)
++{
++	if (counter < CS_LAZY_COUNTERS) {
++		os_atomic_inc(&cs_native4k_lazy_counts[counter], relaxed);
++	}
++}
++
++static void
++cs_native4k_lazy_wired(unsigned long bytes)
++{
++	const unsigned long table_bytes = os_atomic_add(&cs_native4k_table_bytes, bytes, relaxed);
++	if (table_bytes > os_atomic_load(&cs_native4k_table_bytes_peak, relaxed)) {
++		os_atomic_store(&cs_native4k_table_bytes_peak, table_bytes, relaxed);
++	}
++}
++
++/* Through the writable address of each page (vm_fault_cs_lazy_alias: the physical aperture). */
++static void
++cs_native4k_lazy_write(const void *address, const void *data, size_t length)
++{
++	const uint8_t *to = address, *from = data;
++
++	while (length != 0) {
++		const size_t part = MIN(length, (size_t)PAGE_SIZE - ((uintptr_t)to & PAGE_MASK));
++		memcpy(vm_fault_cs_lazy_alias(to), from, part);
++		to += part;
++		from += part;
++		length -= part;
++	}
++}
++
++static int
++cs_native4k_lazy_prepare(vnode_t vp, struct cs_blob *blob)
++{
++	const CS_CodeDirectory *cd = blob->csb_cd;
++	const struct cs_hash *md = blob->csb_hashtype;
++	vm_offset_t storage = 0;
++	vm_size_t allocation;
++	uint64_t limit;
++	off_t end, size = 0;
++	int error;
++
++	/* What cs_native4k_prepare requires of a signature. */
++	if (PAGE_SHIFT != 12 || blob->csb_hash_pageshift != 14 || cd == NULL || md == NULL ||
++	    md->cs_size == 0 || md->cs_size > CS_HASH_MAX_SIZE ||
++	    md->cs_digest_size > CS_HASH_MAX_SIZE || blob->csb_base_offset < 0 ||
++	    (blob->csb_base_offset & PAGE_MASK) || blob->csb_hash_firstlevel_pageshift ||
++	    ((ntohl(cd->version) >= CS_SUPPORTSSCATTER) && ntohl(cd->scatterOffset))) {
++		return ENOTSUP;
++	}
++	limit = ntohl(cd->codeLimit);
++	if (!limit || ((ntohl(cd->version) >= CS_SUPPORTSCODELIMIT64) &&
++	    ntohll(cd->codeLimit64) && ntohll(cd->codeLimit64) != limit) ||
++	    ntohl(cd->nCodeSlots) != ((limit + 16383) >> 14)) {
++		return ENOTSUP;
++	}
++	if (md->cs_size > CS_LAZY_SLOT) {
++		/* No slot holds this hash: the caller makes the eager table. */
++		return 0;
++	}
++	/* The eager read fails on an image that ends before its code limit. */
++	error = vnode_size(vp, &size, vfs_context_current());
++	if (error != 0) {
++		return error;
++	}
++	if (os_add_overflow(blob->csb_base_offset, (off_t)limit, &end) || end > size) {
++		return EIO;
++	}
++
++	const uint32_t blocks = (uint32_t)((limit + CS_LAZY_BLOCK - 1) / CS_LAZY_BLOCK);
++	const uint32_t chunks = (blocks + CS_LAZY_CHUNK_BLOCKS - 1) / CS_LAZY_CHUNK_BLOCKS;
++	allocation = round_page(sizeof(struct cs_native4k_lazy) + (vm_size_t)chunks * sizeof(struct cs_native4k_lazy_chunk *));
++	if (kmem_alloc(kernel_map, &storage, allocation, KMA_KOBJECT | KMA_ZERO, VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
++		return ENOMEM;
++	}
++	struct cs_native4k_lazy *lazy = (struct cs_native4k_lazy *)storage;
++	lazy->allocation = allocation;
++	lazy->blocks = blocks;
++	lazy->chunks = chunks;
++	if (mach_vm_protect(kernel_map, storage, allocation, FALSE, VM_PROT_READ) != KERN_SUCCESS) {
++		kmem_free(kernel_map, storage, allocation);
++		return EPERM;
++	}
++	cs_native4k_lazy_wired((unsigned long)allocation);
++	blob->csb_native4k_lazy = lazy;
++	blob->csb_native4k_hash_count = (vm_size_t)((limit + PAGE_MASK) >> PAGE_SHIFT);
++	os_atomic_inc(&cs_native4k_lazy_blobs, relaxed);
++	return 0;
++}
++
++/* The blob is being freed and nothing can validate against it any more. */
++static void
++cs_native4k_lazy_free(struct cs_blob *blob)
++{
++	struct cs_native4k_lazy *lazy = blob->csb_native4k_lazy;
++	unsigned long bytes = (unsigned long)lazy->allocation;
++
++	for (uint32_t i = 0; i < lazy->chunks; i++) {
++		struct cs_native4k_lazy_chunk *chunk = os_atomic_load(&lazy->chunk[i], relaxed);
++		if (chunk != NULL) {
++			kmem_free(kernel_map, (vm_offset_t)chunk, CS_LAZY_CHUNK_SIZE);
++			bytes += CS_LAZY_CHUNK_SIZE;
++		}
++	}
++	kmem_free(kernel_map, (vm_offset_t)lazy, lazy->allocation);
++	os_atomic_sub(&cs_native4k_table_bytes, bytes, relaxed);
++	os_atomic_inc(&cs_native4k_released_blobs, relaxed);
++	if (blob->csb_native4k_touched != NULL) {
++		kfree_data(blob->csb_native4k_touched,
++		    cs_native4k_touched_words(blob->csb_native4k_hash_count) * sizeof(uint32_t));
++		blob->csb_native4k_touched = NULL;
++	}
++	blob->csb_native4k_lazy = NULL;
++	blob->csb_native4k_hash_count = 0;
++}
++
++/* The chunk of a block; with create, a new one is put in the table when there is none (NULL when there is no memory). */
++static struct cs_native4k_lazy_chunk *
++cs_native4k_lazy_chunk(const struct cs_native4k_lazy *lazy, uint32_t block, bool create)
++{
++	const uint32_t index = block / CS_LAZY_CHUNK_BLOCKS;
++	struct cs_native4k_lazy_chunk *chunk = os_atomic_load(&lazy->chunk[index], acquire);
++	vm_offset_t storage = 0;
++
++	if (chunk != NULL || !create) {
++		return chunk;
++	}
++	if (kmem_alloc(kernel_map, &storage, CS_LAZY_CHUNK_SIZE, KMA_KOBJECT | KMA_DATA | KMA_ZERO,
++	    VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
++		return NULL;
++	}
++	if (mach_vm_protect(kernel_map, storage, CS_LAZY_CHUNK_SIZE, FALSE, VM_PROT_READ) != KERN_SUCCESS) {
++		kmem_free(kernel_map, storage, CS_LAZY_CHUNK_SIZE);
++		return NULL;
++	}
++	struct cs_native4k_lazy_chunk *_Atomic *slot = vm_fault_cs_lazy_alias(&lazy->chunk[index]);
++	if (os_atomic_cmpxchgv(slot, NULL, (struct cs_native4k_lazy_chunk *)storage, &chunk, release)) {
++		cs_native4k_lazy_wired(CS_LAZY_CHUNK_SIZE);
++		os_atomic_inc(&cs_native4k_chunks_made, relaxed);
++		return (struct cs_native4k_lazy_chunk *)storage;
++	}
++	/* Another thread's chunk is in the table. */
++	kmem_free(kernel_map, storage, CS_LAZY_CHUNK_SIZE);
++	return chunk;
++}
++
++static uint8_t
++cs_native4k_lazy_state(const struct cs_native4k_lazy *lazy, uint32_t block)
++{
++	const struct cs_native4k_lazy_chunk *chunk = cs_native4k_lazy_chunk(lazy, block, false);
++
++	return chunk == NULL ? CS_LAZY_UNKNOWN : os_atomic_load(&chunk->state[block % CS_LAZY_CHUNK_BLOCKS], acquire);
++}
++
++/*
++ * Records the answer for a block: ready with its derived hashes, or bad. Ready is final and its hashes are written once,
++ * before the state; bad gives way to ready (another thread's buffer matched) and never replaces it.
++ */
++static void
++cs_native4k_lazy_record(struct cs_native4k_lazy_chunk *chunk, uint32_t block, const void *derived)
++{
++	const uint32_t at = block % CS_LAZY_CHUNK_BLOCKS;
++	_Atomic uint8_t *state = vm_fault_cs_lazy_alias(&chunk->state[at]);
++
++	lck_mtx_lock(&cs_native4k_lazy_lock);
++	const uint8_t now = os_atomic_load(state, relaxed);
++	if (now != CS_LAZY_READY && derived != NULL) {
++		cs_native4k_lazy_write(chunk->hash[at], derived, sizeof(chunk->hash[at]));
++		os_atomic_store(state, CS_LAZY_READY, release);
++		os_atomic_inc(&cs_native4k_lazy_blocks, relaxed);
++		os_atomic_inc(&cs_native4k_full_blocks, relaxed);
++	} else if (now == CS_LAZY_UNKNOWN) {
++		os_atomic_store(state, CS_LAZY_BAD, release);
++		os_atomic_inc(&cs_native4k_lazy_bad, relaxed);
++		os_atomic_inc(&cs_validate_page_bad_hash, relaxed);
++	}
++	lck_mtx_unlock(&cs_native4k_lazy_lock);
++}
++
++/*
++ * The blob that validates this page of the file, when it is a lazy one and the page has a derived hash; the choice of
++ * the blob is that of cs_validate_hash.
++ */
++static const struct cs_blob *
++cs_native4k_lazy_find(struct vnode *vp, memory_object_offset_t page_offset, uint32_t *block)
++{
++	if (!cs_native4k_lazy || vp == NULL) {
++		return NULL;
++	}
++	for (const struct cs_blob *blob = ubc_get_cs_blobs(vp); blob != NULL; blob = blob->csb_next) {
++		const off_t offset = (off_t)page_offset - blob->csb_base_offset;
++		if (offset < blob->csb_start_offset || offset >= blob->csb_end_offset ||
++		    blob->csb_mem_kaddr == NULL || blob->csb_cd == NULL) {
++			continue;
++		}
++		const struct cs_native4k_lazy *lazy = blob->csb_native4k_lazy;
++		if (lazy == NULL || blob->csb_hash_pageshift != 14 || (offset & PAGE_MASK) ||
++		    offset >= (off_t)ntohl(blob->csb_cd->codeLimit) || (uint64_t)offset / CS_LAZY_BLOCK >= lazy->blocks) {
++			return NULL;
++		}
++		*block = (uint32_t)((uint64_t)offset / CS_LAZY_BLOCK);
++		return blob;
++	}
++	return NULL;
++}
++
++boolean_t
++cs_native4k_lazy_pending(struct vnode *vp, memory_object_offset_t page_offset)
++{
++	uint32_t block = 0;
++	const struct cs_blob *blob = cs_native4k_lazy_find(vp, page_offset, &block);
++
++	return blob != NULL && cs_native4k_lazy_state(blob->csb_native4k_lazy, block) == CS_LAZY_UNKNOWN;
++}
++
++/* Authenticates one block that has no answer yet. */
++static kern_return_t
++cs_native4k_lazy_block(struct vnode *vp, const struct cs_blob *blob, uint32_t block)
++{
++	const struct cs_native4k_lazy *lazy = blob->csb_native4k_lazy;
++	const CS_CodeDirectory *cd = blob->csb_cd;
++	const struct cs_hash *md = blob->csb_hashtype;
++	const uint64_t start = (uint64_t)block * CS_LAZY_BLOCK;
++	const size_t length = (size_t)MIN((uint64_t)CS_LAZY_BLOCK, (uint64_t)ntohl(cd->codeLimit) - start);
++	const memory_object_offset_t position = (memory_object_offset_t)blob->csb_base_offset + start;
++	const memory_object_control_t control = ubc_getobject(vp, UBC_FLAGS_NONE);
++	const uint64_t read_start = mach_absolute_time();
++	uint8_t derived[CS_LAZY_BLOCK / 4096][CS_LAZY_SLOT];
++	uint8_t digest[CS_HASH_MAX_SIZE];
++	union cs_hash_union ctx;
++	kern_return_t kr = KERN_SUCCESS;
++	uint8_t *buffer;
++
++	if (control == MEMORY_OBJECT_CONTROL_NULL) {
++		return KERN_MEMORY_ERROR;
++	}
++	buffer = kalloc_data(CS_LAZY_BLOCK, Z_WAITOK);
++	if (buffer == NULL) {
++		return KERN_RESOURCE_SHORTAGE;
++	}
++	/* One page at a time: no page is held busy while the next one is paged in. */
++	for (size_t sub = 0; sub < length && kr == KERN_SUCCESS; sub += PAGE_SIZE) {
++		kr = vm_fault_cs_lazy_fetch(control, position + sub, position, position + CS_LAZY_BLOCK, buffer + sub);
++	}
++	const uint64_t hash_start = mach_absolute_time();
++	os_atomic_add(&cs_native4k_read_ticks, hash_start - read_start, relaxed);
++	if (kr == KERN_SUCCESS) {
++		const char *lower = blob->csb_mem_kaddr;
++		const uint8_t *expected = hashes(cd, block, md->cs_size, lower, lower + blob->csb_mem_size);
++		bool matches = false;
++
++		os_atomic_add(&cs_native4k_bytes, (uint64_t)length, relaxed);
++		if (expected != NULL) {
++			struct cs_native4k_clock clock;
++			cs_native4k_clock_start(&clock);
++			md->cs_init(&ctx);
++			cs_text_fixup_hash(vp, position, buffer, length, md, &ctx);
++			md->cs_final(digest, &ctx);
++			matches = bcmp(expected, digest, md->cs_size) == 0;
++			if (matches) {
++				bzero(derived, sizeof(derived));
++				for (size_t sub = 0; sub < length; sub += PAGE_SIZE) {
++					md->cs_init(&ctx);
++					cs_text_fixup_hash(vp, position + sub, buffer + sub,
++					    MIN((size_t)PAGE_SIZE, length - sub), md, &ctx);
++					md->cs_final(digest, &ctx);
++					memcpy(derived[sub >> PAGE_SHIFT], digest, md->cs_size);
++				}
++			}
++			cs_native4k_clock_stop(&clock, (matches ? 2 : 1) * (uint64_t)length);
++		}
++		const uint64_t chunk_start = mach_absolute_time();
++		struct cs_native4k_lazy_chunk *chunk = cs_native4k_lazy_chunk(lazy, block, true);
++		const uint64_t record_start = mach_absolute_time();
++		os_atomic_add(&cs_native4k_chunk_ticks, record_start - chunk_start, relaxed);
++		if (chunk == NULL) {
++			kr = KERN_RESOURCE_SHORTAGE;
++		} else {
++			cs_native4k_lazy_record(chunk, block, matches ? derived : NULL);
++			os_atomic_add(&cs_native4k_record_ticks, mach_absolute_time() - record_start, relaxed);
++		}
++	}
++	if (kr != KERN_SUCCESS) {
++		os_atomic_inc(&cs_native4k_lazy_errors, relaxed);
++	}
++	const uint64_t end = mach_absolute_time();
++	os_atomic_add(&cs_native4k_hash_ticks, end - hash_start, relaxed);
++	os_atomic_add(&cs_native4k_lazy_ticks, end - read_start, relaxed);
++	kfree_data(buffer, CS_LAZY_BLOCK);
++	return kr;
++}
++
++kern_return_t
++cs_native4k_lazy_authenticate(struct vnode *vp, memory_object_offset_t offset, vm_size_t length, unsigned int site)
++{
++	const memory_object_offset_t end = offset + length;
++
++	for (memory_object_offset_t page = offset & ~(memory_object_offset_t)PAGE_MASK; page < end; page += PAGE_SIZE) {
++		uint32_t block = 0;
++		const struct cs_blob *blob = cs_native4k_lazy_find(vp, page, &block);
++
++		if (blob == NULL || cs_native4k_lazy_state(blob->csb_native4k_lazy, block) != CS_LAZY_UNKNOWN) {
++			continue;
++		}
++		cs_native4k_lazy_count(site);
++		const kern_return_t kr = cs_native4k_lazy_block(vp, blob, block);
++		if (kr != KERN_SUCCESS) {
++			return kr;
++		}
++	}
++	return KERN_SUCCESS;
++}
++
++/*
++ * The derived hash of a page of a lazy blob for cs_validate_hash, or NULL with the answer: CS_VALIDATE_UNREADY for a
++ * block that is not authenticated, CS_VALIDATE_TAINTED for a bad block and for a page that has no derived hash.
++ */
++static const unsigned char *
++cs_native4k_lazy_hash(const struct cs_blob *blob, off_t offset, off_t limit, size_t hash_size, unsigned *answer)
++{
++	const struct cs_native4k_lazy *lazy = blob->csb_native4k_lazy;
++	const uint64_t block = (uint64_t)offset / CS_LAZY_BLOCK;
++
++	*answer = CS_VALIDATE_TAINTED;
++	if (offset < 0 || (offset & PAGE_MASK) || offset >= limit || block >= lazy->blocks || hash_size > CS_LAZY_SLOT) {
++		return NULL;
++	}
++	const struct cs_native4k_lazy_chunk *chunk = cs_native4k_lazy_chunk(lazy, (uint32_t)block, false);
++	const uint8_t state =
++	    chunk == NULL ? CS_LAZY_UNKNOWN : os_atomic_load(&chunk->state[block % CS_LAZY_CHUNK_BLOCKS], acquire);
++	if (state == CS_LAZY_READY) {
++		return chunk->hash[block % CS_LAZY_CHUNK_BLOCKS][((uint64_t)offset % CS_LAZY_BLOCK) >> PAGE_SHIFT];
++	}
++	if (state == CS_LAZY_UNKNOWN) {
++		*answer = CS_VALIDATE_UNREADY;
++		os_atomic_inc(&cs_native4k_lazy_unready, relaxed);
++	}
++	return NULL;
++}
++
++/*
++ * The counters as one line: per class blobs/size/ms, then the ms inside the reads and inside the hashing, the 16 KiB
++ * blocks hashed and the ones touched (of those, in class 2 blobs), the page validations served from derived hashes, the
++ * wired KiB of derived hashes now and at most, the blobs released and refused, and the longest prepare. Then the lazy
++ * form: whether it is on, its blobs, the blocks authenticated at first use, the bad ones, the authentications that
++ * failed to read or allocate and the ms inside all of them; "retry" is what each site did with a page whose block was
++ * not authenticated (page: vm_fault_page authenticated and the fault started again; fast: the fast path of vm_fault left
++ * it to the slow path; wire: vm_fault_wire_fast left it to vm_fault; load: header blocks at image activation; enter:
++ * vm_fault_enter gave the fault back); "unready" is the validations that met such a block all the same, in total and
++ * for entering or copying a page, a pager's source page, a text revalidation and cs_validate_range. These must be 0.
++ * Last the digests alone ("sha", cs_native4k_clock_stop), on efficiency cores and on the others: MiB hashed, ms of wall
++ * time and ms the threads ran; then the chunks made and the ms in making them and in recording answers.
++ */
++size_t cs_native4k_stats_text(char *text, size_t size);
++size_t
++cs_native4k_stats_text(char *text, size_t size)
++{
++	uint64_t class_ns[3], read_ns, hash_ns, longest_ns = 0, longest_bytes = 0;
++	char longest_name[sizeof(cs_native4k_longest_name)] = "";
++
++	for (unsigned int i = 0; i < 3; i++) {
++		absolutetime_to_nanoseconds(os_atomic_load(&cs_native4k_classes[i].ticks, relaxed), &class_ns[i]);
++	}
++	absolutetime_to_nanoseconds(os_atomic_load(&cs_native4k_read_ticks, relaxed), &read_ns);
++	absolutetime_to_nanoseconds(os_atomic_load(&cs_native4k_hash_ticks, relaxed), &hash_ns);
++	/* While a prepare is recording itself the line is printed without the longest one; the caller never waits here. */
++	if (lck_mtx_try_lock(&cs_native4k_longest_lock)) {
++		absolutetime_to_nanoseconds(cs_native4k_longest_ticks, &longest_ns);
++		longest_bytes = cs_native4k_longest_bytes;
++		strlcpy(longest_name, cs_native4k_longest_name, sizeof(longest_name));
++		lck_mtx_unlock(&cs_native4k_longest_lock);
++	}
++	const size_t length = (size_t)scnprintf(text, size,
++	           "exec %llu/%lluK/%llums lib %llu/%lluK/%llums large %llu/%lluM/%llums read %llums hash %llums "
++	           "blocks %lu touched %lu large %lu checks %lu table %luK peak %luK released %lu refused %lu "
++	           "longest %llums %lluK %s",
++	           os_atomic_load(&cs_native4k_classes[0].blobs, relaxed),
++	           os_atomic_load(&cs_native4k_classes[0].bytes, relaxed) >> 10, class_ns[0] / NSEC_PER_MSEC,
++	           os_atomic_load(&cs_native4k_classes[1].blobs, relaxed),
++	           os_atomic_load(&cs_native4k_classes[1].bytes, relaxed) >> 10, class_ns[1] / NSEC_PER_MSEC,
++	           os_atomic_load(&cs_native4k_classes[2].blobs, relaxed),
++	           os_atomic_load(&cs_native4k_classes[2].bytes, relaxed) >> 20, class_ns[2] / NSEC_PER_MSEC,
++	           read_ns / NSEC_PER_MSEC, hash_ns / NSEC_PER_MSEC,
++	           os_atomic_load(&cs_native4k_full_blocks, relaxed),
++	           os_atomic_load(&cs_native4k_touched[0], relaxed), os_atomic_load(&cs_native4k_touched[1], relaxed),
++	           os_atomic_load(&cs_native4k_page_checks, relaxed),
++	           os_atomic_load(&cs_native4k_table_bytes, relaxed) >> 10,
++	           os_atomic_load(&cs_native4k_table_bytes_peak, relaxed) >> 10,
++	           os_atomic_load(&cs_native4k_released_blobs, relaxed),
++	           os_atomic_load(&cs_native4k_refused_blobs, relaxed),
++	           longest_ns / NSEC_PER_MSEC, longest_bytes >> 10, longest_name);
++	uint64_t lazy_ns;
++	absolutetime_to_nanoseconds(os_atomic_load(&cs_native4k_lazy_ticks, relaxed), &lazy_ns);
++	const size_t lazy_length = (size_t)scnprintf(text + length, size - length,
++	           " lazy %u blobs %lu auth %lu bad %lu err %lu %llums retry page %lu fast %lu wire %lu load %lu enter %lu "
++	           "unready %lu map %lu pager %lu reval %lu range %lu",
++	           cs_native4k_lazy, os_atomic_load(&cs_native4k_lazy_blobs, relaxed),
++	           os_atomic_load(&cs_native4k_lazy_blocks, relaxed), os_atomic_load(&cs_native4k_lazy_bad, relaxed),
++	           os_atomic_load(&cs_native4k_lazy_errors, relaxed), lazy_ns / NSEC_PER_MSEC,
++	           os_atomic_load(&cs_native4k_lazy_counts[CS_LAZY_SITE_FAULT_PAGE], relaxed),
++	           os_atomic_load(&cs_native4k_lazy_counts[CS_LAZY_SITE_FAULT_FAST], relaxed),
++	           os_atomic_load(&cs_native4k_lazy_counts[CS_LAZY_SITE_WIRE_FAST], relaxed),
++	           os_atomic_load(&cs_native4k_lazy_counts[CS_LAZY_SITE_LOADER], relaxed),
++	           os_atomic_load(&cs_native4k_lazy_counts[CS_LAZY_SITE_ENTER], relaxed),
++	           os_atomic_load(&cs_native4k_lazy_unready, relaxed),
++	           os_atomic_load(&cs_native4k_lazy_counts[CS_LAZY_MISS_MAP], relaxed),
++	           os_atomic_load(&cs_native4k_lazy_counts[CS_LAZY_MISS_PAGER], relaxed),
++	           os_atomic_load(&cs_native4k_lazy_counts[CS_LAZY_MISS_REVALIDATE], relaxed),
++	           os_atomic_load(&cs_native4k_lazy_counts[CS_LAZY_MISS_RANGE], relaxed));
++	uint64_t wall_ns[2], cpu_ns[2], chunk_ns, record_ns;
++	for (unsigned int i = 0; i < 2; i++) {
++		absolutetime_to_nanoseconds(os_atomic_load(&cs_native4k_digest_wall[i], relaxed), &wall_ns[i]);
++		absolutetime_to_nanoseconds(os_atomic_load(&cs_native4k_digest_cpu[i], relaxed), &cpu_ns[i]);
++	}
++	absolutetime_to_nanoseconds(os_atomic_load(&cs_native4k_chunk_ticks, relaxed), &chunk_ns);
++	absolutetime_to_nanoseconds(os_atomic_load(&cs_native4k_record_ticks, relaxed), &record_ns);
++	return length + lazy_length + (size_t)scnprintf(text + length + lazy_length, size - length - lazy_length,
++	           " sha E %lluM/%llums/%llums P %lluM/%llums/%llums chunks %lu %llums record %llums",
++	           os_atomic_load(&cs_native4k_digest_bytes[0], relaxed) >> 20, wall_ns[0] / NSEC_PER_MSEC,
++	           cpu_ns[0] / NSEC_PER_MSEC,
++	           os_atomic_load(&cs_native4k_digest_bytes[1], relaxed) >> 20, wall_ns[1] / NSEC_PER_MSEC,
++	           cpu_ns[1] / NSEC_PER_MSEC,
++	           os_atomic_load(&cs_native4k_chunks_made, relaxed), chunk_ns / NSEC_PER_MSEC, record_ns / NSEC_PER_MSEC);
++}
++
++static int
++sysctl_cs_native4k_stats SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char text[800];
++
++	(void)cs_native4k_stats_text(text, sizeof(text));
++	return SYSCTL_OUT(req, text, strlen(text) + 1);
++}
++SYSCTL_PROC(_vm, OID_AUTO, cs_native4k_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_cs_native4k_stats, "A", "Cost of code signatures with 16 KiB hash pages on 4 KiB pages");
++#else
++/* No signatures with 16 KiB hash pages on this kernel: nothing is ever pending. */
++uint32_t cs_native4k_lazy = 0;
++
++boolean_t
++cs_native4k_lazy_pending(__unused struct vnode *vp, __unused memory_object_offset_t page_offset)
++{
++	return FALSE;
++}
++
++kern_return_t
++cs_native4k_lazy_authenticate(__unused struct vnode *vp, __unused memory_object_offset_t offset, __unused vm_size_t length,
++    __unused unsigned int site)
++{
++	return KERN_SUCCESS;
++}
++
++void
++cs_native4k_lazy_count(__unused unsigned int counter)
++{
++}
+ #endif
+ static boolean_t
+ cs_validate_hash(
+@@ -6058,7 +6863,16 @@
+ #if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
+ 			if (PAGE_SHIFT == 12 && blob->csb_hash_pageshift == 14) {
+ 				vm_size_t index = (vm_size_t)offset >> PAGE_SHIFT;
+-				if ((offset & PAGE_MASK) || offset >= codeLimit ||
++				if (blob->csb_native4k_lazy != NULL) {
++					/* cs-lazy=1: the hash derived when the page's block was authenticated, or no answer yet. */
++					unsigned answer = CS_VALIDATE_TAINTED;
++					hash = cs_native4k_lazy_hash(blob, offset, codeLimit, hashtype->cs_size, &answer);
++					if (hash == NULL) {
++						*bytes_processed = PAGE_SIZE;
++						*tainted = answer;
++						return FALSE;
++					}
++				} else if ((offset & PAGE_MASK) || offset >= codeLimit ||
+ 				    blob->csb_native4k_hashes == NULL ||
+ 				    index >= blob->csb_native4k_hash_count ||
+ 				    hashtype->cs_size > blob->csb_native4k_hashes_size ||
+@@ -6066,10 +6880,12 @@
+ 					*bytes_processed = PAGE_SIZE;
+ 					*tainted = CS_VALIDATE_TAINTED;
+ 					return FALSE;
++				} else {
++					hash = blob->csb_native4k_hashes + index * hashtype->cs_size;
+ 				}
+-				hash = blob->csb_native4k_hashes + index * hashtype->cs_size;
+ 				native4k_cached = TRUE;
+ 				os_atomic_inc(&cs_native4k_page_checks, relaxed);
++				cs_native4k_touch(blob, index, codeLimit > CS_NATIVE4K_UNCACHED);
+ 			} else
+ #endif
+ 			{
+@@ -6130,7 +6946,8 @@
+ 				size_t partial_size = MIN(size - i, (1U << blob->csb_hash_firstlevel_pageshift));
+ 
+ 				hashtype->cs_init(&partialctx);
+-				hashtype->cs_update(&partialctx, partial_data, partial_size);
++				cs_text_fixup_hash(pager != NULL ? vnode_pager_lookup_vnode(pager) : NULL,
++				    page_offset + i, partial_data, partial_size, hashtype, &partialctx);
+ 				hashtype->cs_final(partial_digest, &partialctx);
+ 
+ 				/* Update cumulative multi-level hash */
+@@ -6139,7 +6956,8 @@
+ 				i += partial_size;
+ 			}
+ 		} else {
+-			hashtype->cs_update(&mdctx, data, size);
++			cs_text_fixup_hash(pager != NULL ? vnode_pager_lookup_vnode(pager) : NULL,
++			    page_offset, data, size, hashtype, &mdctx);
+ 		}
+ 		hashtype->cs_final(actual_hash, &mdctx);
+ 
+@@ -6310,7 +7128,91 @@
+ 	cs_text_fixup_parsed = cs_text_fixup_count;
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, cs_text_fixup_init);
++
++/*
++ * Hash the signed bytes of a resident page without undoing its executable fixups. The same vnode pages can be
++ * fetched again for a 16 KiB authentication or a 4 KiB revalidation. Only exact, configured replacement bytes
++ * are substituted; every other byte still has to match the original signature. No allocation or vnode I/O is
++ * permitted here: page validation holds VM object locks. The small snapshot also bounds kernel stack use.
++ */
++static void
++cs_text_fixup_hash(struct vnode *vp, memory_object_offset_t offset, const void *data,
++    size_t length, const struct cs_hash *md, union cs_hash_union *ctx)
++{
++	const uint8_t *source = data;
++	uint8_t snapshot[256];
++	bool affected = false;
++
++	for (uint32_t i = 0; i < cs_text_fixup_count; i++) {
++		const struct cs_text_fixup *f = &cs_text_fixups[i];
++		if (vp == NULLVP || vp->v_name == NULL || strcmp(vp->v_name, f->name) != 0 ||
++		    f->offset < offset || f->offset - offset > length ||
++		    f->length > length - (f->offset - offset)) {
++			continue;
++		}
++		if (memcmp(source + (f->offset - offset), f->replacement, f->length) == 0) {
++			affected = true;
++			break;
++		}
++	}
++	if (!affected) {
++		md->cs_update(ctx, source, length);
++		return;
++	}
++	for (size_t start = 0; start < length;) {
++		const size_t part = MIN(sizeof(snapshot), length - start);
++		memcpy(snapshot, source + start, part);
++		for (uint32_t i = 0; i < cs_text_fixup_count; i++) {
++			const struct cs_text_fixup *f = &cs_text_fixups[i];
++			if (strcmp(vp->v_name, f->name) != 0 || f->offset < offset ||
++			    f->offset - offset > length || f->length > length - (f->offset - offset)) {
++				continue;
++			}
++			const size_t at = (size_t)(f->offset - offset);
++			if (at >= start + part || at + f->length <= start ||
++			    memcmp(source + at, f->replacement, f->length) != 0) {
++				continue;
++			}
++			const size_t first = MAX(at, start), last = MIN(at + f->length, start + part);
++			memcpy(snapshot + (first - start), f->original + (first - at), last - first);
++		}
++		md->cs_update(ctx, snapshot, part);
++		start += part;
++	}
++}
+ 
++/* Return signed bytes for filesystem verification while resident text remains executable. */
++void *
++cs_text_fixup_signed_copy(struct vnode *vp, off_t offset, const void *data, size_t length)
++{
++	if (vp == NULLVP || vp->v_name == NULL || offset < 0) {
++		return NULL;
++	}
++	uint8_t *snapshot = NULL;
++	for (uint32_t i = 0; i < cs_text_fixup_count; i++) {
++		const struct cs_text_fixup *f = &cs_text_fixups[i];
++		if (strcmp(vp->v_name, f->name) != 0 || f->offset < (uint64_t)offset ||
++		    f->offset - (uint64_t)offset > length ||
++		    f->length > length - (f->offset - (uint64_t)offset)) {
++			continue;
++		}
++		const size_t at = (size_t)(f->offset - (uint64_t)offset);
++		const uint8_t *source = snapshot ? snapshot : data;
++		if (memcmp(source + at, f->replacement, f->length) != 0) {
++			continue;
++		}
++		if (snapshot == NULL) {
++			snapshot = kalloc_data(length, Z_WAITOK);
++			if (snapshot == NULL) {
++				return NULL;
++			}
++			memcpy(snapshot, data, length);
++		}
++		memcpy(snapshot + at, f->original, f->length);
++	}
++	return snapshot;
++}
++
+ /*
+  * Applies the fixups that fall in this validated page of vp. kva is a writable kernel address of the page. Returns the
+  * number of fixups written, so the caller makes the instruction cache coherent.
+@@ -6399,6 +7301,13 @@
+ 		    &bytes_processed,
+ 		    &subrange_tainted);
+ 
++#if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
++		if (subrange_tainted & CS_VALIDATE_UNREADY) {
++			/* cs-lazy=1: the block was not authenticated; the range is not validated and not tainted. */
++			cs_native4k_lazy_count(CS_LAZY_MISS_RANGE);
++			subrange_tainted &= ~CS_VALIDATE_UNREADY;
++		}
++#endif
+ 		*tainted |= subrange_tainted;
+ 
+ 		if (bytes_processed == 0) {
+--- a/bsd/sys/ubc_internal.h
++++ b/bsd/sys/ubc_internal.h
+@@ -169,6 +169,11 @@
+ 	const uint8_t   *csb_native4k_hashes;
+ 	vm_size_t       csb_native4k_hashes_size;
+ 	vm_size_t       csb_native4k_hash_count;
++	/* Which original 16K blocks had a page validated, one bit each; a measurement, never read to decide anything. */
++	uint32_t        *csb_native4k_touched;
++	/* Boot argument cs-lazy=1: the states and derived hashes of the original 16K blocks, each filled when one of its
++	 * pages is first validated. NULL for a blob whose derived hashes were all made when it was added. */
++	struct cs_native4k_lazy *csb_native4k_lazy;
+ };
+ 
+ /*
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -104,6 +104,7 @@
+ #include <vm/vm_protos_internal.h>
+ #include <vm/vm_external.h>
+ #include <vm/memory_object.h>
++#include <vm/memory_object_internal.h>
+ #include <vm/vm_purgeable_internal.h>   /* Needed by some vm_page.h macros */
+ #include <vm/vm_shared_region.h>
+ #if __arm64__
+@@ -428,7 +429,146 @@
+ 	}
+ 	if (token.thread != THREAD_NULL) {
+ 		thread_priority_floor_end(&token);
++	}
++}
++
++/*
++ * Signatures with 16 KiB hash pages on this kernel's 4 KiB pages, boot argument cs-lazy=1 (bsd/kern/ubc_subr.c): the
++ * 16 KiB block of a page of a signed file is authenticated when one of its pages is first validated, and that pages
++ * the block in. The validations run with the object locked and often the page busy, so each path that leads to one
++ * asks here first, with the page's object locked (shared is enough): true means that this page would be hashed and
++ * that its block has no answer yet. vm_fault_page then drops everything, authenticates and has the fault start again;
++ * the paths that find their page without it go to a path that does (the fast path of vm_fault to the slow path,
++ * vm_fault_wire_fast to vm_fault). A validation that meets such a block all the same accepts nothing and marks nothing:
++ * the page stays "not validated, not tainted" and is validated on its next use.
++ */
++static bool
++vm_fault_cs_lazy_pending(
++	vm_object_t     object,
++	vm_page_t       m)
++{
++	struct vnode    *vnode;
++
++	if (__probable(!cs_native4k_lazy) || !object->code_signed) {
++		return false;
++	}
++	/* What vm_page_validate_cs_fast answers without a hash. */
++	if (m->vmp_wpmapped || m->vmp_cs_validated == VMP_CS_ALL_TRUE || m->vmp_cs_tainted != VMP_CS_ALL_FALSE ||
++	    object->internal || !object->alive || object->terminating ||
++	    object->pager == MEMORY_OBJECT_NULL || !object->pager_ready) {
++		return false;
++	}
++	vnode = vnode_pager_lookup_vnode(object->pager);
++	return vnode != NULL && cs_native4k_lazy_pending(vnode, m->vmp_offset + object->paging_offset);
++}
++
++/*
++ * The recorded answers of the authentications (states and derived hashes) are wired kernel memory that is mapped
++ * read-only before anything can reach it. They are written through the physical aperture, as the elements of the
++ * read-only zones are on a kernel without a monitor (pmap_ro_zone_memcpy): this is the address there of a byte of them.
++ */
++void *
++vm_fault_cs_lazy_alias(
++	const void      *address)
++{
++#if __arm64__
++	const pmap_paddr_t pa = kvtophys((vm_offset_t)address);
++
++	if (pa == 0) {
++		panic("%s: %p is not mapped", __func__, address);
++	}
++	return (void *)phystokv(pa);
++#else
++	panic("%s: %p: no signatures with 16 KiB hash pages here", __func__, address);
++#endif
++}
++
++/*
++ * One page of a signed file for the authentication of its 16 KiB block (cs_native4k_lazy_authenticate): the page at
++ * this offset of the file is paged in through vm_fault_page, as a pager's source page is, and copied out. The caller
++ * holds no VM lock and no busy page, and only this one page is held busy here, for the copy: a file system that pages
++ * in whole blocks waits for the busy pages around the one it reads, and must never wait for one of this thread's.
++ * The page is not validated: the block's hash decides about the copies.
++ */
++kern_return_t
++vm_fault_cs_lazy_fetch(
++	memory_object_control_t control,
++	memory_object_offset_t  page_offset,
++	memory_object_offset_t  cluster_start,
++	memory_object_offset_t  cluster_end,
++	void                    *buffer)
++{
++	vm_object_t             object = memory_object_control_to_vm_object(control);
++	struct vm_object_fault_info fault_info = {
++		.interruptible = THREAD_UNINT,
++		.behavior = VM_BEHAVIOR_DEFAULT,
++		.stealth = TRUE,
++		.fi_cs_lazy_fetch = TRUE,
++	};
++	vm_page_t               page, top_page;
++	vm_object_t             page_object;
++	vm_prot_t               prot;
++	kern_return_t           error_code;
++	vm_fault_return_t       vmfr;
++
++	if (object == VM_OBJECT_NULL) {
++		return KERN_MEMORY_ERROR;
++	}
++retry:
++	vm_page_grab_prime();
++	vm_object_lock(object);
++	if (!object->alive || object->terminating || object->pager == MEMORY_OBJECT_NULL || !object->pager_ready ||
++	    page_offset < object->paging_offset || cluster_start < object->paging_offset) {
++		vm_object_unlock(object);
++		return KERN_MEMORY_ERROR;
++	}
++	vm_object_paging_begin(object);
++	/* The read around the page stays inside its block. */
++	fault_info.lo_offset = cluster_start - object->paging_offset;
++	fault_info.hi_offset = cluster_end - object->paging_offset;
++	error_code = 0;
++	prot = VM_PROT_READ;
++	page = VM_PAGE_NULL;
++	top_page = VM_PAGE_NULL;
++	vmfr = vm_fault_page(object, page_offset - object->paging_offset, VM_PROT_READ, FALSE, FALSE, &prot, &page,
++	    &top_page, NULL, &error_code, FALSE, &fault_info, NULL);
++	switch (vmfr) {
++	case VM_FAULT_SUCCESS:
++		break;
++	case VM_FAULT_RETRY:
++		goto retry;
++	case VM_FAULT_MEMORY_SHORTAGE:
++		if (vm_page_wait(THREAD_UNINT)) {
++			goto retry;
++		}
++		return KERN_RESOURCE_SHORTAGE;
++	case VM_FAULT_SUCCESS_NO_VM_PAGE:
++		vm_object_paging_end(object);
++		vm_object_unlock(object);
++		return KERN_MEMORY_ERROR;
++	default:
++		return KERN_MEMORY_ERROR;
+ 	}
++	page_object = VM_PAGE_OBJECT(page);
++	bcopy((const void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(page) << PAGE_SHIFT), buffer, PAGE_SIZE);
++	if (page->vmp_q_state != VM_PAGE_ON_SPECULATIVE_Q) {
++		/* As a pager does with its source page: a page left on no queue is never reclaimed. */
++		vm_page_lockspin_queues();
++		if (page->vmp_q_state != VM_PAGE_ON_SPECULATIVE_Q) {
++			vm_page_speculate(page, FALSE);
++		}
++		vm_page_unlock_queues();
++	}
++	vm_page_wakeup_done(page_object, page);
++	vm_object_paging_end(page_object);
++	vm_object_unlock(page_object);
++	if (top_page != VM_PAGE_NULL) {
++		vm_object_lock(object);
++		VM_PAGE_FREE(top_page);
++		vm_object_paging_end(object);
++		vm_object_unlock(object);
++	}
++	return KERN_SUCCESS;
+ }
+ 
+ #define ALIGNED(x) (((x) & (PAGE_SIZE_64 - 1)) == 0)
+@@ -1565,6 +1705,44 @@
+ 					return VM_FAULT_RETRY;
+ 				}
+ 			}
++			if (!must_be_resident && !fault_info->fi_cs_lazy_fetch &&
++			    __improbable(vm_fault_cs_lazy_pending(object, m))) {
++				/*
++				 * CODE SIGNING, cs-lazy=1:
++				 * Whoever gets this page will validate it, with the object locked, and its
++				 * 16 KiB block has not been authenticated. Do that now, where nothing is
++				 * held: give up the page, the locks and the top page, keep the object and
++				 * its pager (and with the pager the vnode's signatures) with a reference
++				 * and a paging reference, page the block in and start the fault again. The
++				 * block then has an answer, so this is not taken a second time for it. A
++				 * block that cannot be read fails the fault.
++				 */
++				struct vnode *cs_vnode = vnode_pager_lookup_vnode(object->pager);
++				const memory_object_offset_t cs_offset = m->vmp_offset + object->paging_offset;
++				kern_return_t cs_kr;
++
++				vm_object_reference_locked(object);
++				vm_object_paging_begin(object);
++				vm_fault_cleanup(object, first_m);
++				thread_interrupt_level(interruptible_state);
++
++				cs_kr = cs_native4k_lazy_authenticate(cs_vnode, cs_offset, PAGE_SIZE, CS_LAZY_SITE_FAULT_PAGE);
++
++				vm_object_lock(object);
++				vm_object_paging_end(object);
++				vm_object_unlock(object);
++				vm_object_deallocate(object);
++				if (cs_kr == KERN_SUCCESS) {
++					return VM_FAULT_RETRY;
++				}
++				if (cs_kr == KERN_RESOURCE_SHORTAGE) {
++					return VM_FAULT_MEMORY_SHORTAGE;
++				}
++				if (error_code) {
++					*error_code = KERN_MEMORY_ERROR;
++				}
++				return VM_FAULT_MEMORY_ERROR;
++			}
+ 			if (type_of_fault == NULL && (m->vmp_q_state == VM_PAGE_ON_SPECULATIVE_Q) &&
+ 			    !(fault_info != NULL && fault_info->stealth)) {
+ 				/*
+@@ -2836,6 +3014,16 @@
+ #else /* CODE_SIGNING_MONITOR */
+ 		vm_page_validate_cs(m, fault_page_size, fault_phys_offset);
+ #endif /* CODE_SIGNING_MONITOR */
++
++		if (__improbable(vm_fault_cs_lazy_pending(VM_PAGE_OBJECT(m), m))) {
++			/*
++			 * cs-lazy=1: the page's 16 KiB block was not authenticated, so the validation gave no
++			 * answer. The paths of vm_fault see to it before they get here; for any other, nothing is
++			 * entered and the fault is given back the way an interrupted one is, to be taken again.
++			 */
++			cs_native4k_lazy_count(CS_LAZY_SITE_ENTER);
++			return KERN_ABORTED;
++		}
+ 	}
+ 
+ 	/* If the map is switched, and is switch-protected, we must protect
+@@ -5418,6 +5606,16 @@
+ 				goto done;
+ 			}
+ 			assert(m_object == VM_PAGE_OBJECT(m));
++
++			if (__improbable(vm_fault_cs_lazy_pending(m_object, m))) {
++				/*
++				 * cs-lazy=1: the page's 16 KiB block is not authenticated and that needs
++				 * to page in... let the slow path deal with it: vm_fault_page authenticates
++				 * and the fault starts again.
++				 */
++				cs_native4k_lazy_count(CS_LAZY_SITE_FAULT_FAST);
++				break;
++			}
+ 
+ 			if (vm_fault_cs_need_validation(map->pmap, m, m_object,
+ 			    PAGE_SIZE, 0) ||
+@@ -7963,6 +8161,14 @@
+ 		kr = KERN_SUCCESS;
+ 		goto done;
+ 	}
++	if (__improbable(vm_fault_cs_lazy_pending(object, m))) {
++		/*
++		 * cs-lazy=1: the page's 16 KiB block is not authenticated; give up, vm_fault does it.
++		 */
++		cs_native4k_lazy_count(CS_LAZY_SITE_WIRE_FAST);
++		kr = KERN_FAILURE;
++		goto unlock_and_deallocate;
++	}
+ 
+ 	/*
+ 	 * The page must already be wired
+@@ -8904,10 +9110,11 @@
+ 	return FALSE;
+ }
+ 
+-void
+-vm_page_validate_cs_mapped_slow(
++static void
++vm_page_validate_cs_mapped_slow_site(
+ 	vm_page_t       page,
+-	const void      *kaddr)
++	const void      *kaddr,
++	unsigned int    cs_lazy_miss)
+ {
+ 	vm_object_t             object;
+ 	memory_object_offset_t  mo_offset;
+@@ -8952,6 +9159,12 @@
+ 	page->vmp_cs_tainted |= tainted;
+ 	page->vmp_cs_nx |= nx;
+ 
++	if (__improbable(cs_native4k_lazy != 0) && validated == VMP_CS_ALL_FALSE && tainted == VMP_CS_ALL_FALSE &&
++	    cs_native4k_lazy_pending(vnode, mo_offset)) {
++		/* The page's 16 KiB block was not authenticated: no answer, and whoever led here is counted. */
++		cs_native4k_lazy_count(cs_lazy_miss);
++	}
++
+ #if __arm64__
+ 	/* Boot-argument fixups of signed text land after validation, through the physical aperture, before any mapping. */
+ 	if (validated == VMP_CS_ALL_TRUE && tainted == VMP_CS_ALL_FALSE &&
+@@ -8971,6 +9184,14 @@
+ }
+ 
+ void
++vm_page_validate_cs_mapped_slow(
++	vm_page_t       page,
++	const void      *kaddr)
++{
++	vm_page_validate_cs_mapped_slow_site(page, kaddr, CS_LAZY_MISS_PAGER);
++}
++
++void
+ vm_page_validate_cs_mapped(
+ 	vm_page_t       page,
+ 	vm_map_size_t   fault_page_size,
+@@ -8985,7 +9206,8 @@
+ static void
+ vm_page_map_and_validate_cs(
+ 	vm_object_t     object,
+-	vm_page_t       page)
++	vm_page_t       page,
++	unsigned int    cs_lazy_miss)
+ {
+ 	vm_object_offset_t      offset;
+ 	vm_map_offset_t         koffset;
+@@ -9031,7 +9253,7 @@
+ 	kaddr = CAST_DOWN(vm_offset_t, koffset);
+ 
+ 	/* validate the mapped page */
+-	vm_page_validate_cs_mapped_slow(page, (const void *) kaddr);
++	vm_page_validate_cs_mapped_slow_site(page, (const void *) kaddr, cs_lazy_miss);
+ 
+ 	assert(page->vmp_busy);
+ 	assert(object == VM_PAGE_OBJECT(page));
+@@ -9064,7 +9286,7 @@
+ 	if (vm_page_validate_cs_fast(page, fault_page_size, fault_phys_offset)) {
+ 		return;
+ 	}
+-	vm_page_map_and_validate_cs(object, page);
++	vm_page_map_and_validate_cs(object, page, CS_LAZY_MISS_MAP);
+ }
+ 
+ void
+@@ -9639,7 +9861,7 @@
+ 	/*
+ 	 * Check the code signature of the page in question.
+ 	 */
+-	vm_page_map_and_validate_cs(object, page);
++	vm_page_map_and_validate_cs(object, page, CS_LAZY_MISS_REVALIDATE);
+ 
+ 	/*
+ 	 * At this point:
+--- a/osfmk/vm/vm_object_xnu.h
++++ b/osfmk/vm/vm_object_xnu.h
+@@ -123,7 +123,8 @@
+ 	/* boolean_t */ fi_used_for_tpro:1,
+ 	/* boolean_t */ fi_change_wiring:1,
+ 	/* boolean_t */ fi_no_sleep:1,
+-	    __vm_object_fault_info_unused_bits:19;
++	/* boolean_t */ fi_cs_lazy_fetch:1,     /* vm_fault_cs_lazy_fetch: the page is wanted to authenticate its block */
++	    __vm_object_fault_info_unused_bits:18;
+ 	int             pmap_options;
+ };
+ 
+--- a/osfmk/vm/vm_protos.h
++++ b/osfmk/vm/vm_protos.h
+@@ -286,6 +286,39 @@
+     vm_size_t size,
+     unsigned *result);
+ extern uint32_t cs_text_fixup_page(struct vnode *vp, memory_object_offset_t page_offset, void *kva);
++
++/*
++ * Signatures with 16 KiB hash pages on 4 KiB pages, boot argument cs-lazy=1 (bsd/kern/ubc_subr.c): an original 16 KiB
++ * block is authenticated against the code directory when one of its pages is first validated. cs_native4k_lazy_pending
++ * says that the block of this page of the file has not been authenticated yet (any lock that keeps the vnode's
++ * signatures, such as the lock of its VM object, is enough; it never sleeps). cs_native4k_lazy_authenticate does it for
++ * the blocks of a range of the file: it pages the blocks in, so the caller holds no VM lock and no busy page, and keeps
++ * the vnode's signatures alive (a paging reference on its VM object, or a reference on the vnode). It returns
++ * KERN_SUCCESS when every block now has an answer, right or wrong, KERN_RESOURCE_SHORTAGE to wait for memory and try
++ * again, anything else when a block could not be read. vm_fault_cs_lazy_fetch (osfmk/vm/vm_fault.c) copies one page of
++ * the vnode's VM object out for it; cluster_start and cluster_end bound the read around it. vm_fault_cs_lazy_alias is
++ * the writable address, valid to the end of its page, of a byte of the recorded answers, which are mapped read-only.
++ */
++enum {
++	CS_LAZY_SITE_FAULT_PAGE,        /* vm_fault_page authenticated, the fault starts again */
++	CS_LAZY_SITE_FAULT_FAST,        /* the fast path of vm_fault left the page to the slow path */
++	CS_LAZY_SITE_WIRE_FAST,         /* vm_fault_wire_fast left the page to vm_fault */
++	CS_LAZY_SITE_LOADER,            /* the Mach-O header blocks at image activation */
++	CS_LAZY_SITE_ENTER,             /* vm_fault_enter met an unauthenticated block after all and gave the fault back */
++	CS_LAZY_MISS_MAP,               /* a validation met an unauthenticated block: entering or copying a page */
++	CS_LAZY_MISS_PAGER,             /* the same in a pager's validation of a source page */
++	CS_LAZY_MISS_REVALIDATE,        /* the same in the revalidation of a text page */
++	CS_LAZY_MISS_RANGE,             /* the same in cs_validate_range */
++	CS_LAZY_COUNTERS
++};
++extern uint32_t cs_native4k_lazy;
++extern boolean_t cs_native4k_lazy_pending(struct vnode *vp, memory_object_offset_t page_offset);
++extern kern_return_t cs_native4k_lazy_authenticate(struct vnode *vp, memory_object_offset_t offset, vm_size_t length,
++    unsigned int site);
++extern void cs_native4k_lazy_count(unsigned int counter);
++extern kern_return_t vm_fault_cs_lazy_fetch(memory_object_control_t control, memory_object_offset_t page_offset,
++    memory_object_offset_t cluster_start, memory_object_offset_t cluster_end, void *buffer);
++extern void *vm_fault_cs_lazy_alias(const void *address);
+ extern void cs_validate_page(
+ 	struct vnode *vp,
+ 	memory_object_t pager,

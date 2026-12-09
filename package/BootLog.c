@@ -74,6 +74,14 @@ extern const char *boot_progress_tag(void) __attribute__((weak_import));
 extern unsigned boot_ui_trace_role_rows(unsigned, char [][120], unsigned, unsigned) __attribute__((weak_import));
 extern unsigned boot_kthread_blocked_rows(char [][120], unsigned) __attribute__((weak_import));
 extern unsigned boot_kthread_cpu_rows(char [][120], unsigned) __attribute__((weak_import));
+// ShengUfs: command, wait and root window statistics (NativeUfs.cpp native_ufs_stats_text) and the Data store's command times.
+extern void native_ufs_stats_text(char *, size_t) __attribute__((weak_import));
+extern volatile uint64_t native_ufs_store_rd_ops __attribute__((weak_import)), native_ufs_store_rd_ticks __attribute__((weak_import)),
+    native_ufs_store_wr_ops __attribute__((weak_import)), native_ufs_store_wr_ticks __attribute__((weak_import)),
+    native_ufs_store_sync_ops __attribute__((weak_import)), native_ufs_store_sync_ticks __attribute__((weak_import)),
+    native_ufs_store_max_ticks __attribute__((weak_import));
+extern volatile uint64_t native_ufs_read_ticks __attribute__((weak_import)), native_ufs_verify_ticks __attribute__((weak_import));
+extern void native_ufs_window_text(char *, size_t) __attribute__((weak_import));
 extern void boot_lsstore_watch(void) __attribute__((weak_import));
 extern unsigned boot_lsstore_row(char *, unsigned) __attribute__((weak_import));
 extern volatile uint32_t native_late_probe_step __attribute__((weak_import));
@@ -120,9 +128,11 @@ extern volatile uint32_t native_wifi_ev[48] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_ldo[24] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_mhi[16] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_mhi_ms[8] __attribute__((weak_import));
-extern char native_wifi_text[512][112] __attribute__((weak_import));
+// sheng's Wi-Fi text rings: nothing on this board writes them (their counts stay 0), and the build's weak defaults take these sizes
+// into the kernel's __DATA, which has no room to spare (512 and 128 lines were 70 KiB). One line each keeps the symbols.
+extern char native_wifi_text[1][112] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_text_n __attribute__((weak_import));
-extern char native_wifi_note[128][112] __attribute__((weak_import));
+extern char native_wifi_note[1][112] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_note_n __attribute__((weak_import));
 extern int native_ufs_extra_fault(uint32_t *) __attribute__((weak_import));
 extern struct {uint32_t stage, scans, frames, beacons, bss_seen; int last_err;} nw_wifi_stats __attribute__((weak_import));
@@ -1008,6 +1018,43 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
         n += snprintf(row + n, sizeof row - n, " %u:%llu", ids[k], (unsigned long long)counts[k]);
       at = put(out, at, cap, row, sizeof row);
     }
+    // [ufs] the storage driver's counters since boot (fields: NativeUfs.cpp native_ufs_stats_text), split before irqs=; [ufs store]
+    // the Data store's reads, writes and cache flushes: count/ms, and the longest single call in us.
+    if (&native_ufs_stats_text) {
+      char ufs[640];
+      native_ufs_stats_text(ufs, sizeof ufs);
+      char *split = NULL;
+      for (char *c = ufs; *c && !split; ++c) if (!strncmp(c, " irqs=", 6)) split = c;
+      if (split) *split = 0;
+      at = put(out, at, cap, ufs, sizeof ufs);
+      if (split) {split[0] = '['; char more[400]; snprintf(more, sizeof more, "[ufs+] %s", split + 1); at = put(out, at, cap, more, sizeof more);}
+    }
+    if (&native_ufs_store_rd_ops) {
+      uint64_t r = 0, w = 0, f = 0, m = 0;
+      absolutetime_to_nanoseconds(native_ufs_store_rd_ticks, &r); absolutetime_to_nanoseconds(native_ufs_store_wr_ticks, &w);
+      absolutetime_to_nanoseconds(native_ufs_store_sync_ticks, &f); absolutetime_to_nanoseconds(native_ufs_store_max_ticks, &m);
+      snprintf(row, sizeof row, "[ufs store] rd %llu/%llums wr %llu/%llums sync %llu/%llums max %lluus",
+               (unsigned long long)native_ufs_store_rd_ops, (unsigned long long)(r / 1000000), (unsigned long long)native_ufs_store_wr_ops,
+               (unsigned long long)(w / 1000000), (unsigned long long)native_ufs_store_sync_ops, (unsigned long long)(f / 1000000),
+               (unsigned long long)(m / 1000));
+      at = put(out, at, cap, row, sizeof row);
+    }
+    // [ufs root] root window time in the device reads and in the block integrity checks (SHA-256), ms since boot.
+    if (&native_ufs_read_ticks && &native_ufs_verify_ticks) {
+      uint64_t r = 0, v = 0;
+      absolutetime_to_nanoseconds(native_ufs_read_ticks, &r); absolutetime_to_nanoseconds(native_ufs_verify_ticks, &v);
+      snprintf(row, sizeof row, "[ufs root] read %llums verify %llums", (unsigned long long)(r / 1000000), (unsigned long long)(v / 1000000));
+      at = put(out, at, cap, row, sizeof row);
+    }
+    // [ufs who] root window reads since boot by window and by calling process: MiB/requests.
+    if (&native_ufs_window_text) {
+      char who[600]; native_ufs_window_text(who, sizeof who);
+      char *mid = NULL;
+      for (char *c = who; *c && !mid; ++c) if (!strncmp(c, " | procs:", 9)) mid = c;
+      if (mid) *mid = 0;
+      char line[620]; snprintf(line, sizeof line, "[ufs who] %s", who); at = put(out, at, cap, line, sizeof line);
+      if (mid) {snprintf(line, sizeof line, "[ufs who+] %s", mid + 3); at = put(out, at, cap, line, sizeof line);}
+    }
     if (&boot_lsstore_watch) {
       boot_lsstore_watch();
       char lsrow[300];
@@ -1233,10 +1280,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
         static uint32_t shown;
         const uint32_t n = native_wifi_text_n;
         uint32_t i = shown;
-        if (n - i > 512) i = n - 512;
+        if (n - i > sizeof native_wifi_text / sizeof native_wifi_text[0]) i = n - (uint32_t)(sizeof native_wifi_text / sizeof native_wifi_text[0]);
         for (uint32_t k = 0; i < n && k < 100; ++i, ++k) {
           char line[124];
-          snprintf(line, sizeof line, "[wifi-log] %.110s", native_wifi_text[i % 512]);
+          snprintf(line, sizeof line, "[wifi-log] %.110s", native_wifi_text[i % (sizeof native_wifi_text / sizeof native_wifi_text[0])]);
           at = put(out, at, cap, line, sizeof line);
         }
         shown = i;
@@ -1245,10 +1292,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
           static uint32_t noted;
           const uint32_t m = native_wifi_note_n;
           uint32_t j = noted;
-          if (m - j > 128) j = m - 128;
+          if (m - j > sizeof native_wifi_note / sizeof native_wifi_note[0]) j = m - (uint32_t)(sizeof native_wifi_note / sizeof native_wifi_note[0]);
           for (uint32_t k = 0; j < m && k < 40; ++j, ++k) {
             char line[124];
-            snprintf(line, sizeof line, "[wifi-msg] %.110s", native_wifi_note[j % 128]);
+            snprintf(line, sizeof line, "[wifi-msg] %.110s", native_wifi_note[j % (sizeof native_wifi_note / sizeof native_wifi_note[0])]);
             at = put(out, at, cap, line, sizeof line);
           }
           noted = j;
