@@ -7,7 +7,13 @@ import hashlib, json, shlex, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from kernel_target import TRIPLE
+import os
+# amethyst-w3: a board build without kernel_target.py / xcrun / brew (UniXNU-amethyst, Linux host) names its kernel target, clang and LLVM
+# tools in the environment; without them this script behaves as before.
+if os.environ.get('NW_KERNEL_TRIPLE'):
+    TRIPLE = os.environ['NW_KERNEL_TRIPLE']
+else:
+    from kernel_target import TRIPLE
 
 module = Path(sys.argv[1]).resolve()
 out = Path(sys.argv[2]).resolve()
@@ -18,7 +24,7 @@ raw.mkdir(exist_ok=True)
 subprocess.run(['bash', str(module / 'tools/fetch-sources.sh')], check=True, stdout=subprocess.DEVNULL)
 subprocess.run(['bash', str(module / 'tools/prepare.sh')], check=True, stdout=subprocess.DEVNULL)
 subprocess.run(['bash', str(module / 'tools/prepare-ath11k.sh')], check=True, stdout=subprocess.DEVNULL)
-clang = subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()
+clang = os.environ.get('NW_CLANG') or subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()
 resource = subprocess.run([clang, '-print-resource-dir'], check=True, capture_output=True, text=True).stdout.strip() + '/include'
 flags = ['-target', TRIPLE, '-mkernel', '-O2', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common', '-fno-strict-aliasing', '-fwrapv',
          '-fno-stack-protector', '-Wno-incompatible-pointer-types', '-Wno-error', '-fno-delete-null-pointer-checks', '-mgeneral-regs-only', '-momit-leaf-frame-pointer', '-std=gnu11', '-w',
@@ -79,7 +85,7 @@ def build(job):
         'dependencies': {str(Path(path).absolute()): hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in header_paths}}, sort_keys=True) + '\n')
     return raw_obj
 
-with ThreadPoolExecutor(8) as pool:
+with ThreadPoolExecutor(int(os.environ.get('NW_JOBS', '8'))) as pool:
     raw_objects = list(pool.map(build, jobs))
 
 # The module's global names (sock_release, kernel_sendmsg, ...) are common in a kernel: give every one the prefix nwk_ except the entry points the board uses.
@@ -87,7 +93,7 @@ from wifi_entry_points import KEEP
 keep = set(KEEP)
 objs = [o for _, o, _ in jobs]
 names = set()
-llvm = Path(subprocess.run(['brew', '--prefix', 'llvm'], check=True, capture_output=True, text=True).stdout.strip()) / 'bin'
+llvm = Path(os.environ['NW_LLVM_BIN']) if os.environ.get('NW_LLVM_BIN') else Path(subprocess.run(['brew', '--prefix', 'llvm'], check=True, capture_output=True, text=True).stdout.strip()) / 'bin'
 for o in raw_objects:
     r = subprocess.run([str(llvm / 'llvm-nm'), '-g', '--defined-only', str(o)], check=True, capture_output=True, text=True)
     for line in r.stdout.splitlines():
