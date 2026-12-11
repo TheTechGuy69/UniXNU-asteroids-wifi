@@ -16,13 +16,37 @@ def git(directory, *arguments):
                           capture_output=True, text=True).stdout.strip()
 
 
+def fetch_locked(directory, source):
+    """A fresh copy of exactly the locked commit: never a branch or tag head, which can move (releng/*) or name a tag object."""
+    commit = source["commit"]
+    if len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit):
+        raise SystemExit(f"{directory.name}: the lock's commit must be a full 40-hex commit id, not {commit!r}")
+    directory.mkdir(parents=True)
+    git(directory, "init", "-q")
+    git(directory, "remote", "add", "origin", source["url"])
+    # Non-cone patterns, set before the checkout so only the locked paths are written.
+    git(directory, "config", "core.sparseCheckout", "true")
+    (directory / ".git/info").mkdir(exist_ok=True)
+    (directory / ".git/info/sparse-checkout").write_text("".join(f"{path}\n" for path in source["paths"]))
+    subprocess.run(["git", "-C", str(directory), "fetch", "--depth", "1", "--filter=blob:none", "--no-tags", "origin", commit],
+                   check=True)
+    kind = git(directory, "cat-file", "-t", "FETCH_HEAD")
+    if kind != "commit":
+        raise SystemExit(f"{directory.name}: the lock's {commit} is a {kind} object, not a commit; lock the peeled commit ({source['ref']}^{{}})")
+    fetched = git(directory, "rev-parse", "FETCH_HEAD")
+    if fetched != commit:
+        raise SystemExit(f"{directory.name}: fetched {fetched}, expected {commit}")
+    git(directory, "checkout", "-q", "--detach", "FETCH_HEAD")
+
+
 def resolve(name, source, check_only):
     directory = ROOT / "deps" / name
     if not directory.exists():
         if check_only:
             raise SystemExit(f"missing source: {directory}")
-        subprocess.run(["git", "clone", "--depth", "1", "--branch", source["ref"],
-                        "--filter=blob:none", "--sparse", source["url"], str(directory)], check=True)
+        fetch_locked(directory, source)
+    if git(directory, "cat-file", "-t", "HEAD") != "commit":
+        raise SystemExit(f"{name}: HEAD is not a commit")
     revision = git(directory, "rev-parse", "HEAD")
     if revision != source["commit"]:
         raise SystemExit(f"{name}: expected {source['commit']}, found {revision}; preserve the existing checkout and select the locked source")
