@@ -758,7 +758,11 @@ class IONetworkStackUserClient : public IOUserClient {
     if (said++ < 16) {
       char text[200] = "?";
       if (OSSerialize *s = OSSerialize::withCapacity(512)) { if (properties && properties->serialize(s)) strlcpy(text, s->text(), sizeof text); s->release(); }
+#ifdef NW_LOG_HASHED
+      log(6, "wifi-net: network stack command: %zu bytes h=%08x", strlen(text), name_hash(reinterpret_cast<const uint8_t *>(text), strlen(text)));
+#else
       log(6, "wifi-net: network stack command %s", text);
+#endif
     }
     return kIOReturnSuccess;
   }
