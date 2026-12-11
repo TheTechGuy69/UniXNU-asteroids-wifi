@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -26,8 +27,11 @@ link = []
 if args.target in ("ios", "macos"):
     sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos" if args.target == "ios" else "macosx", "--show-sdk-path"],
                                   text=True).strip()
-    link = ["-target", "arm64e-apple-ios27.0" if args.target == "ios" else "arm64e-apple-macos27.0", "-isysroot", sdk]
+    # amethyst-w4: NW_SUPPLICANT_IOS_TARGET=arm64-apple-ios17.0 (iPadOS 17 runs owner code as arm64), NW_SUPPLICANT_CFLAGS extra defines
+    ios = os.environ.get("NW_SUPPLICANT_IOS_TARGET", "arm64e-apple-ios27.0")
+    link = ["-target", ios if args.target == "ios" else "arm64e-apple-macos27.0", "-isysroot", sdk]
     flags += link
+flags += shlex.split(os.environ.get("NW_SUPPLICANT_CFLAGS", ""))
 command = ["make", f"-j{args.jobs}", "wpa_supplicant", "V=1", f"CC={compiler}",
            f"BUILDDIR={output}", f"EXTRA_CFLAGS={shlex.join(flags)}", f"LDFLAGS={shlex.join(link)}"]
 # Upstream shares this output between target-specific object directories.

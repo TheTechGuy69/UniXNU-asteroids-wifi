@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // asteroids: sheng's WifiNet.cpp (ht94911/UniXNU-sheng 0215f34) unchanged; the board hooks it calls are in AsteroidsWifi.cpp.
+// amethyst-w4 (UniXNU-amethyst W4), each change behind a macro so asteroids' build is unchanged:
+//   NW_LOG_HASHED: network names and hardware addresses only as length + FNV-1a hash in the log;
+//   NW_NO_AUTOJOIN: the unattended join test (wifi-aj, join.txt: a network key in a file) compiled out;
+//   NW_REQUEST_LOG_LIMIT: individual request rows (default 300), plus per-type counts for the board (sheng_wifi_request_counts);
+//   NW_NETWORK_CONTROLLER_SHELL: IO80211Controller under an IONetworkController shell class (a class match on IONetworkController finds it).
 // The WiFi module's network side: the Ethernet interface the system routes through, the registry entries by which the wireless daemon and
 // the network configuration find a wireless interface, and the Apple80211 requests (ioctls on that interface) the daemon uses to scan,
 // join and read state. Nothing here talks to the radio: it calls the module's station interface (nw_abi.h) and turns what it answers into
@@ -153,6 +158,13 @@ bool gJoinPending;
 unsigned gScanCursor, gScanning;
 bool gUserJoin;   // the wireless daemon joined, left or switched the radio itself: the unattended test join steps aside
 uint32_t gLogged[256 / 32];
+uint32_t gRequestCount[256];   // requests per type (types >= 255 counted in the last slot)
+#ifndef NW_REQUEST_LOG_LIMIT
+#define NW_REQUEST_LOG_LIMIT 300
+#endif
+#ifdef NW_LOG_HASHED
+uint32_t name_hash(const uint8_t *d, size_t n) { uint32_t h = 2166136261u; for (size_t i = 0; i < n; ++i) h = (h ^ d[i]) * 16777619u; return h; }
+#endif
 
 void log(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void log(int level, const char *fmt, ...) {
@@ -654,7 +666,11 @@ int apple80211(bool set, apple80211req &rq) {
     nw_bss_info b; const int count = nw_wifi_bss_count();
     if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { gScanCursor = 0; return EIO; }   // after the last record
     gScanCursor++; fill_result(out.res, b);
+#ifdef NW_LOG_HASHED
+    if (gResultsShown < 24) { ++gResultsShown; log(6, "wifi-net: scan result %u: %u MHz, %d dBm, ssid len %u h=%08x", gScanCursor, b.freq_mhz, b.signal_dbm, b.ssid_len, name_hash(b.ssid, b.ssid_len)); }
+#else
     if (gResultsShown < 24) { ++gResultsShown; log(6, "wifi-net: scan result %u: %u MHz, %d dBm, %.*s", gScanCursor, b.freq_mhz, b.signal_dbm, b.ssid_len, reinterpret_cast<const char *>(b.ssid)); }
+#endif
     return copy_out(rq, &out.res, sizeof out.res); }
   case kCurrentNetwork: {
     if (st.state < NW_STA_ASSOC) return ENOENT;
@@ -688,7 +704,8 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
           cmd == SIOCSA80211 ? 'S' : 'G', e, current.state,
           __atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE), gAssocResult, current.signal_dbm);
     }
-    if (shown < 300 || first || joinState) { ++shown; log(6, "wifi-net: request %u: type %d %s len %u val %d -> %d (len %u val %d)", shown, type, cmd == SIOCSA80211 ? "set" : "get", len, val, e, rq->req_len, rq->req_val); }
+    gRequestCount[type >= 0 && type < 255 ? type : 255]++;
+    if (shown < NW_REQUEST_LOG_LIMIT || first || joinState) { ++shown; log(6, "wifi-net: request %u: type %d %s len %u val %d -> %d (len %u val %d)", shown, type, cmd == SIOCSA80211 ? "set" : "get", len, val, e, rq->req_len, rq->req_val); }
     return e;
   }
   case SIOCGIFMEDIA: {
@@ -708,8 +725,15 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
 }  // namespace
 #if !SHENG_WIFI_ETHERNET
 
+#ifdef NW_NETWORK_CONTROLLER_SHELL
+class IONetworkController : public IOService { OSDeclareDefaultStructors(IONetworkController); };
+OSDefineMetaClassAndStructors(IONetworkController, IOService);
+class IO80211Controller : public IONetworkController { OSDeclareDefaultStructors(IO80211Controller); };
+OSDefineMetaClassAndStructors(IO80211Controller, IONetworkController);
+#else
 class IO80211Controller : public IOService { OSDeclareDefaultStructors(IO80211Controller); };
 OSDefineMetaClassAndStructors(IO80211Controller, IOService);
+#endif
 class IONetworkInterface : public IOService { OSDeclareDefaultStructors(IONetworkInterface); };
 OSDefineMetaClassAndStructors(IONetworkInterface, IOService);
 // The system's network configuration and wireless daemon tell a wireless interface by its class name.
@@ -901,6 +925,7 @@ void trafficLog(void *, wait_result_t) {
   }
 }
 
+#ifndef NW_NO_AUTOJOIN
 // Unattended testing: when the firmware container holds a file named join.txt (the network name on the first line, the key on the second) the
 // board joins that network by itself once a scan has found it, with the call the wireless daemon's join makes. Without the file nothing happens.
 void autoJoin(void *, wait_result_t) {
@@ -929,6 +954,7 @@ void autoJoin(void *, wait_result_t) {
   memset(psk, 0, sizeof psk);
   thread_terminate(current_thread());
 }
+#endif  // NW_NO_AUTOJOIN
 
 }  // namespace
 
@@ -948,6 +974,13 @@ extern "C" unsigned sheng_wifi_rx_rows(char rows[][120], unsigned max) {
                         static_cast<unsigned long long>(copy / 1000000), static_cast<unsigned long long>(input / 1000000), gTcp.inOrder, gTcp.ahead, gTcp.late);
   if (n < max) snprintf(rows[n++], 120, "tcp gaps closed after <2ms %u <10ms %u <50ms %u <150ms %u more %u", gTcp.closed[0], gTcp.closed[1], gTcp.closed[2],
                         gTcp.closed[3], gTcp.closed[4]);
+  return n;
+}
+
+// The Apple80211 requests seen so far, per type, as "type:count" pairs (the board's periodic row); returns the number of types listed.
+extern "C" unsigned sheng_wifi_request_counts(char *out, unsigned size) {
+  unsigned at = 0, n = 0; if (size) out[0] = 0;
+  for (unsigned t = 0; t < 256 && at + 16 < size; ++t) if (gRequestCount[t]) { at += static_cast<unsigned>(snprintf(out + at, size - at, "%s%u:%u", n ? " " : "", t, gRequestCount[t])); ++n; }
   return n;
 }
 
@@ -981,9 +1014,13 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   if (!attached) { log(3, "wifi-net: no Ethernet controller (ethernet=1) to carry the module's frames"); return; }
   gIf = sheng_ethernet_ifnet();
   nw_wifi_set_events(&gEvents);
+#ifdef NW_NO_AUTOJOIN
+  { thread_t t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }
+#else
   { uint32_t aj = 0; PE_parse_boot_argn("wifi-aj", &aj, sizeof aj);
     thread_t t = nullptr; if (aj && kernel_thread_start(autoJoin, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
     t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }
+#endif
   log(6, "wifi-net: carried by en0 (ShengEthernet), hardware address %02x:%02x:%02x:%02x:%02x:%02x, ifnet %s", mac[0], mac[1], mac[2], mac[3],
       mac[4], mac[5], gIf ? "attached" : "not yet named");
 #else
@@ -1006,10 +1043,18 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   nw_wifi_set_events(&gEvents);
   publish_registry("en0");
   // Unattended test credentials are used only with an explicit opt-in.
+#ifdef NW_NO_AUTOJOIN
+  { thread_t t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }
+#else
   { uint32_t aj = 0; PE_parse_boot_argn("wifi-aj", &aj, sizeof aj);
     thread_t t = nullptr; if (aj && kernel_thread_start(autoJoin, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
     t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }
+#endif
+#ifdef NW_LOG_HASHED
+  log(6, "wifi-net: en0 is up, hardware address h=%08x, capabilities 0x%x", name_hash(mac, 6), ifnet_capabilities_enabled(ifp));
+#else
   log(6, "wifi-net: en0 is up, hardware address %02x:%02x:%02x:%02x:%02x:%02x, capabilities 0x%x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
       ifnet_capabilities_enabled(ifp));
+#endif
 #endif
 }

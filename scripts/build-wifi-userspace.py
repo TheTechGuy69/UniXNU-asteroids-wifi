@@ -24,7 +24,7 @@ import sys
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("output", type=Path)
-parser.add_argument("target", choices=("ios27",))
+parser.add_argument("target", choices=("ios27", "ios17"))   # ios17: amethyst-w4 (arm64, fixed arguments, no launchd job, no join test)
 args = parser.parse_args()
 out = args.output.resolve()
 out.mkdir(parents=True, exist_ok=True)
@@ -33,10 +33,13 @@ component = root / "drivers/Ath11kWifi"
 for name in ("bin", "etc/wifi", "daemons", "firmware"):
     shutil.rmtree(out / name, ignore_errors=True)
     (out / name).mkdir(parents=True)
-join = os.environ.get("UNIXNU_WIFI_JOIN")
+join = os.environ.get("UNIXNU_WIFI_JOIN") if args.target == "ios27" else None   # ios17 never stages a network key
 if join:
     (out / "firmware/join.txt").write_bytes(Path(join).read_bytes())
-subprocess.run([sys.executable, component / "tools/build-supplicant.py", "--target", "ios"], check=True)
+env = dict(os.environ)
+if args.target == "ios17":
+    env.update(NW_SUPPLICANT_IOS_TARGET="arm64-apple-ios17.0", NW_SUPPLICANT_CFLAGS="-DCONFIG_AMETHYST_DEFAULT_ARGS")
+subprocess.run([sys.executable, component / "tools/build-supplicant.py", "--target", "ios"], check=True, env=env)
 binary = out / "bin/unixnu-wpa_supplicant"
 shutil.copy2(component / "out/wpa-ios/bin/wpa_supplicant", binary)
 binary.chmod(0o755)
@@ -56,7 +59,7 @@ if not match:
 job = {"Label": "org.unixnu.wifi.supplicant", "ProgramArguments": [
     "/usr/libexec/unixnu-wpa_supplicant", "-Dsheng", "-ien0", "-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf", "-q", "-s"],
     "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 3, "UserName": "root", "Umask": 0o77, "ProcessType": "Interactive"}
-(out / "daemons/org.unixnu.wifi.supplicant.plist").write_bytes(plistlib.dumps(job))
+if args.target == "ios27": (out / "daemons/org.unixnu.wifi.supplicant.plist").write_bytes(plistlib.dumps(job))   # ios17: started under an existing job
 files = [path for name in ("bin", "etc/wifi", "daemons") for path in sorted((out / name).rglob("*")) if path.is_file()]
 (out / "report.json").write_text(json.dumps({
     "built": True, "target": args.target, "cdhash": match[1], "hardware_verified": False,

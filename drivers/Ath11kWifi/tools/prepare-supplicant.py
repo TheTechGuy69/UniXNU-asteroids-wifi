@@ -56,6 +56,15 @@ replace("wpa_supplicant/wpa_supplicant.c", "\tssid->auth_failures++;",
         "#ifdef CONFIG_DRIVER_SHENG\n\tnw_supplicant_auth_failed(wpa_s, reason);\n#endif\n\n\tssid->auth_failures++;")
 replace("wpa_supplicant/wpa_supplicant.c", '#include "ctrl_iface.h"',
         '#include "ctrl_iface.h"\n#ifdef CONFIG_DRIVER_SHENG\n#include "nw_supplicant_frontend.h"\n#endif')
+# amethyst-w4: started by launchd under an existing job that passes no arguments; with CONFIG_AMETHYST_DEFAULT_ARGS (defined only by
+# amethyst's build) a start without arguments takes the fixed ones: the native backend on en0, the add-on's network-free config, quiet
+# (-q: no INFO messages, so no network name), warnings to syslog (-s).
+replace("wpa_supplicant/main.c", "\tif (os_program_init())\n\t\treturn -1;\n",
+        "#ifdef CONFIG_AMETHYST_DEFAULT_ARGS\n"
+        "\tstatic char *amethyst_argv[] = {NULL, \"-Dsheng\", \"-ien0\", \"-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf\", \"-q\", \"-s\", NULL};\n"
+        "\tif (argc == 1) {\n\t\tamethyst_argv[0] = argv[0];\n\t\targv = amethyst_argv;\n\t\targc = 6;\n\t}\n"
+        "#endif\n"
+        "\tif (os_program_init())\n\t\treturn -1;\n")
 for name, data in staged.items():
     write_changed(out / name, data)
 for relative, source in {
