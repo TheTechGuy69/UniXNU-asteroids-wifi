@@ -115,6 +115,13 @@ struct assoc_request {                                                          
   uint32_t version; uint16_t mode, auth_lower, auth_upper, unused;
   assoc_parameters network; uint8_t rest[0x250 - 0x88];
 };
+// iPadOS 17 (21H461) wifid: 856 bytes, version 1, with the legacy prefix (16-bit authentication fields, the network at 0x0c, the key at
+// +72; PLAN-wifi.md 3.2, measured from the 21H461 IO80211 framework); only the tail grew. Its result travels as on the legacy path
+// (an empty association event, then a get of the result).
+struct assoc_request17 {                                                                          // 856 bytes
+  uint32_t version; uint16_t mode, auth_lower, auth_upper, unused;
+  assoc_parameters network; uint8_t rest[0x358 - 0x88];
+};
 // 24A446 IO80211 __performAssociation uses 32-bit authentication fields. The network
 // prefix moves by four bytes; the trailing fields also grow. Both requests use version 1.
 struct assoc_request27 {                                                                          // 656 bytes
@@ -128,6 +135,8 @@ static_assert(sizeof(assoc_parameters) == 0x7c && __builtin_offsetof(assoc_param
               __builtin_offsetof(assoc_parameters, key_length) == 0x30 &&
               __builtin_offsetof(assoc_parameters, key_cipher) == 0x34, "association network prefix");
 static_assert(sizeof(assoc_request) == 592 && __builtin_offsetof(assoc_request, network) == 0x0c, "legacy association layout");
+static_assert(sizeof(assoc_request17) == 856 && __builtin_offsetof(assoc_request17, network) == 0x0c &&
+              __builtin_offsetof(assoc_request17, network) + __builtin_offsetof(assoc_parameters, key) == 72, "iPadOS 17 association layout");
 static_assert(sizeof(assoc_request27) == 656 && __builtin_offsetof(assoc_request27, network) == 0x10, "24A446 association layout");
 static_assert(sizeof(channels_list) == 4824, "channel list layout");
 static_assert(sizeof(link_event) == 32, "link event layout");
@@ -531,16 +540,19 @@ int copy_in(const apple80211req &rq, void *dst, size_t size) {
 }
 int copy_association(const apple80211req &rq, assoc_parameters &out) {
   // Select only an observed wire layout, never infer it from credential contents.
-  if (rq.req_len != sizeof(assoc_request) && rq.req_len != sizeof(assoc_request27)) {
+  if (rq.req_len != sizeof(assoc_request) && rq.req_len != sizeof(assoc_request27) && rq.req_len != sizeof(assoc_request17)) {
     log(4, "wifi-net: unsupported association layout: %u bytes", rq.req_len);
     return EINVAL;
   }
-  union { assoc_request legacy; assoc_request27 current; } wire;
+  union { assoc_request legacy; assoc_request27 current; assoc_request17 ios17; } wire;
   int error = copy_in(rq, &wire, sizeof wire);
   if (!error) {
     if (rq.req_len == sizeof(assoc_request27)) {
       if (wire.current.version != 1) error = EINVAL;
       else { out = wire.current.network; log(6, "wifi-net: join auth lower %x upper %x", wire.current.auth_lower, wire.current.auth_upper); }
+    } else if (rq.req_len == sizeof(assoc_request17)) {
+      if (wire.ios17.version != 1) error = EINVAL;
+      else { out = wire.ios17.network; log(6, "wifi-net: join auth lower %x upper %x", wire.ios17.auth_lower, wire.ios17.auth_upper); }
     } else {
       if (wire.legacy.version != 1) error = EINVAL;
       else { out = wire.legacy.network; log(6, "wifi-net: join auth lower %x upper %x", wire.legacy.auth_lower, wire.legacy.auth_upper); }
